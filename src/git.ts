@@ -228,7 +228,14 @@ export class Repo {
         ),
       ),
     ].slice(0, 6)
-    return { ...state, head: head.trim(), current: branch.trim() || 'HEAD', refs, recent }
+    return {
+      ...state,
+      head: head.trim(),
+      current: branch.trim() || 'HEAD',
+      refs,
+      recent,
+      remotes: remoteList.split('\n').filter(Boolean),
+    }
   }
   async log(s: Overview, branch: string, count: number, signal?: AbortSignal): Promise<Commit[]> {
     const target = s.refs.find((r) => r.full === branch)
@@ -253,7 +260,7 @@ export class Repo {
     if (file) safePath(this.root, file)
     return this.history([hash(exclude) + '..' + hash(include)], count, signal, file, skip)
   }
-  private async history(revs: string[], count: number, signal?: AbortSignal, file = '', skip = 0) {
+  async history(revs: string[], count: number, signal?: AbortSignal, file = '', skip = 0) {
     const fields = splitZ(
       await this.git(
         [
@@ -343,8 +350,8 @@ export class Repo {
     if (bytes.length > 2_000_000) throw Error('文件过大，单侧 Diff 上限为 2 MB')
     return decode(bytes)
   }
-  async tree(id: string) {
-    return splitZ(await this.git(['ls-tree', '-r', '--name-only', '-z', hash(id), '--']))
+  async tree(id: string, signal?: AbortSignal) {
+    return splitZ(await this.git(['ls-tree', '-r', '--name-only', '-z', hash(id), '--'], signal))
   }
   async patch(id: string, parent?: string) {
     return this.raw([
@@ -422,10 +429,10 @@ export class Repo {
   }
   // Git takes -c's argument and reset's revision before the path separator.
   // Only validated names and full object IDs from the current snapshot reach those slots.
-  async name(value: string) {
+  async name(value: string, signal?: AbortSignal) {
     if (!value || value.startsWith('-') || value.startsWith('@{') || value === 'HEAD' || value.includes('\0'))
       throw Error('分支名无效')
-    const checked = await this.git(['check-ref-format', '--branch', value])
+    const checked = await this.git(['check-ref-format', '--branch', value], signal)
     if (checked.trimEnd() !== value) throw Error('分支名无效')
     return value
   }
@@ -441,10 +448,21 @@ export class Repo {
       ref.full,
     ])
   }
-  async change(s: Overview, op: Operation, target: Ref | string, value = '') {
+  async tagName(value: string) {
+    if (!value || value.startsWith('-') || value.includes('\0')) throw Error('标记名无效')
+    await this.git(['check-ref-format', 'refs/tags/' + value])
+  }
+  async change(s: Overview, op: Operation, target: Ref | string, value = '', valid = () => true) {
     return this.exclusive(async () => {
       const now = await this.overview()
-      if (now.op || now.locked || now.conflicts.length || now.head !== s.head || now.current !== s.current)
+      if (
+        !valid() ||
+        now.op ||
+        now.locked ||
+        now.conflicts.length ||
+        now.head !== s.head ||
+        now.current !== s.current
+      )
         throw Error('仓库状态已变化或有未完成操作，请刷新')
       const ref =
         typeof target === 'string'
@@ -457,8 +475,7 @@ export class Repo {
       if (ref) await this.name(ref.name)
       switch (op) {
         case 'tag':
-          if (!value || value.startsWith('-') || value.includes('\0')) throw Error('标记名无效')
-          await this.git(['check-ref-format', 'refs/tags/' + value])
+          await this.tagName(value)
           return this.git(['tag', '--', value, id])
         case 'detach':
           return this.git(['switch', '--detach', '--', id])

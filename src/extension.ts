@@ -1,6 +1,9 @@
 import * as v from 'vscode'
 import { ComparisonSide } from './comparison'
-import { basename } from 'node:path'
+import { Prompts, diagnostic } from './prompts'
+import { pushDialog } from './push'
+import { Notice, Prompt } from './model'
+import { basename, isAbsolute } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { Repo, conflict, hasDirtyFile } from './git'
 import {
@@ -31,8 +34,6 @@ function minutes() {
 }
 const automatic = () => config().get<boolean>('enabled', true) === true
 const autoText = () => (automatic() ? 'AutoFetch ' + minutes() + 'm' : 'AutoFetch 关')
-const confirm = async (message: string, label = '确认') =>
-  (await v.window.showWarningMessage(message, { modal: true }, label)) === label
 const operation: Record<string, string> = {
   rebase: '继续变基',
   merge: '完成合并',
@@ -40,10 +41,7 @@ const operation: Record<string, string> = {
   revert: '继续还原',
 }
 const showError = (error: unknown) => {
-  void v.window.showErrorMessage('JetGit · ' + (error instanceof Error ? error.message : String(error)))
-}
-function guard(fn: () => Promise<unknown>) {
-  return () => void fn().catch(showError)
+  void v.window.showErrorMessage('JetGit · ' + diagnostic(error))
 }
 function init(web: v.Webview, root: v.Uri, page: string) {
   web.options = {
@@ -73,6 +71,9 @@ class Workspace {
     readonly source: GitRepository,
     readonly changed: () => void,
     readonly root: v.Uri,
+    readonly ui: Prompts,
+    readonly valid: (s: LogData) => boolean,
+    readonly notify: (title: string, detail: string, kind?: Notice['kind']) => void,
     gitPath?: string,
   ) {
     this.repo = new Repo(source.rootUri.fsPath, gitPath)
@@ -113,85 +114,125 @@ class Workspace {
     if (!s.op && !s.conflicts.length) this.known.clear()
     s.conflicts.forEach((p) => this.known.add(p))
     const key = s.op + '|' + s.conflicts.join('\0')
-    if (this.previous !== key && s.conflicts.length && !this.prompt && !this.editors.size)
-      void this.list().catch(showError)
+    if (this.previous !== key && s.conflicts.length && !this.prompt && !this.editors.size) {
+      this.notify('存在未解决的冲突', (s.op || '冲突') + ' · ' + s.conflicts.length + ' 个文件', 'warning')
+      if (!this.ui.busy) void this.list().catch(showError)
+    }
     this.previous = key
   }
-  async action(s: Overview, op: Operation, target: Ref | string) {
+  async action(s: LogData, op: Operation, target: Ref | string) {
     const id = typeof target === 'string' ? target : target.name
-    if (op === 'copy') return v.env.clipboard.writeText(id)
+    const c = typeof target === 'string' ? s.commits.find((c) => c.id === id) : undefined
+    const object = c ? c.id.slice(0, 9) + ' · ' + c.title : id
     let value = ''
-    let explanation = caption(op, id, s.current)
-    if (op === 'tag') {
-      value = (await v.window.showInputBox({ title: '新建轻量标记 · ' + id, prompt: '标记名' })) ?? ''
-      if (!value) return
-      explanation += ' ' + value
-    } else if (op === 'worktree') {
-      const dir = await v.window.showOpenDialog({
-        canSelectFolders: true,
-        canSelectFiles: false,
-        canSelectMany: false,
-        openLabel: '选择空目录',
-      })
-      if (!dir?.length || dir[0].scheme !== 'file') return
-      value = dir[0].fsPath
-      explanation += ' ' + value + '（分离 HEAD）'
-    } else if (op === 'push') {
-      value = await this.repo.upstream(s.current)
-      explanation = '推送截至 ' + id + ' 的提交到 ' + value.replace('\0refs/heads/', '/') + '（不强推）'
-    } else if (op === 'reword') {
-      const old = await this.repo.git(['show', '-s', '--format=%B', id, '--'])
-      const [title, ...body] = old.trimEnd().split('\n')
-      const subject = await v.window.showInputBox({ title: '编辑提交标题（保留正文）', value: title })
-      if (!subject?.trim() || subject === title) return
-      value = [subject, ...body].join('\n')
-      explanation = '改写最新提交标题为 ' + subject
-    } else if (op === 'fixup' || op === 'squash') {
-      value = await this.repo.indexTree()
-      explanation = '将全部暂存改动创建为 ' + op + '! 提交。之后可用交互式变基自动整理。'
-    } else if (op === 'drop') {
-      explanation = '删除所选提交及其改动，重写后续历史。请勿用于已共享的分支。'
-    } else if (op === 'undo') {
-      explanation = '撤消最新提交，保留其改动在暂存区'
-    } else if (op === 'detach') {
-      explanation = '签出修订（分离 HEAD）'
-    } else if (op === 'create') {
-      value =
-        (await v.window.showInputBox({ title: '从 ' + id + ' 新建并签出', prompt: '新的本地分支名' })) ?? ''
-      if (!value) return
-    } else if (op === 'reset') {
-      const mode = await v.window.showQuickPick(
-        [
-          { label: 'Soft', description: '保留工作区和暂存区' },
-          { label: 'Mixed', description: '保留工作区，重置暂存区' },
-          { label: 'Hard', description: '覆盖工作区与暂存区' },
-        ],
-        { title: '将 ' + s.current + ' 重置到 ' + id },
-      )
-      if (!mode) return
-      value = mode.label.toLowerCase()
-      if (!(await confirm(this.repo.root + ' · ' + s.current + ' → ' + id + ' (' + mode.label + ')', '重置')))
-        return
-      if (
-        value === 'hard' &&
-        !(await confirm('未提交的改动可能永久丢失。确认执行 git reset --hard？', '丢弃并重置'))
-      )
-        return
+    let body: string[] = []
+    const prompt: Prompt = {
+      root: this.repo.root,
+      title: caption(op, c ? c.id.slice(0, 9) : id, s.current),
+      to: object,
+      danger: ['drop', 'undo', 'deleteBranch'].includes(op),
+      label: '确认执行',
     }
+    if (op === 'push') {
+      value = await this.repo.upstream(s.current)
+      prompt.from = s.current + ' · ' + object
+      prompt.to = value.replace('\0refs/heads/', '/')
+    } else if (op === 'fixup' || op === 'squash') value = await this.repo.indexTree()
+    else if (op === 'create' || op === 'tag' || op === 'worktree' || op === 'reset' || op === 'reword') {
+      prompt.input = op
+      if (op === 'reword') {
+        const old = await this.repo.git(['show', '-s', '--no-show-signature', '--format=%B', id, '--'])
+        const [title, ...lines] = old.trimEnd().split('\n')
+        prompt.initial = title
+        body = lines
+      }
+    }
+    if (['switch', 'rebase', 'reset', 'detach'].includes(op)) prompt.from = s.current
+    if (['switchRebase', 'merge', 'pullMerge', 'pullRebase', 'pick', 'revert'].includes(op)) {
+      prompt.from = object
+      prompt.to = s.current
+    }
+    const notes: Partial<Record<Operation, string>> = {
+      switch: '切换工作区到目标分支。若未提交的更改会被覆盖，签出将中止。',
+      switchRebase: '签出源分支，再将其提交重放到目标分支。变基将改写提交历史。',
+      merge: '将源分支合入当前分支。遇到冲突时，请先处理冲突再继续。',
+      rebase: '在目标分支上重放当前分支的提交。变基将改写提交历史。',
+      pullRebase: '获取远程分支，再将当前分支变基到获取的提交。这会改写历史。',
+      pullMerge: '获取远程分支并合并到当前分支。',
+      deleteBranch: '仅删除已合入的本地分支，不会删除远端分支。',
+      create: '在所选位置创建并签出本地分支。',
+      tag: '为该提交创建本地轻量标记。',
+      worktree: '请输入绝对路径或选择空目录。新工作树使用分离 HEAD。',
+      reword: '仅修改最新提交的标题，保留正文。提交哈希将改变。',
+      drop: '删除该提交及其改动，重写后续历史。请勿用于已共享的分支。',
+      undo: '撤消最新提交，保留改动在暂存区。',
+      detach: '签出该提交，进入分离 HEAD 状态。',
+      push: '快进推送截至该提交的历史，不推送标记。',
+      pick: '将所选提交的改动应用到当前分支。',
+      revert: '创建一个新提交，抵消所选提交的改动。',
+    }
+    if (op === 'reset') prompt.label = '重置'
+    else prompt.info = notes[op] ?? '用全部暂存改动创建 ' + op + '! 提交，后续可通过交互式变基整理。'
+    if (op === 'create') prompt.title = '新建分支'
+    if (op === 'worktree') prompt.title = '新建工作树'
+    const answer = await this.ui.ask(prompt, async (m, send) => {
+      if (op === 'worktree' && m.action === 'directory') {
+        const dir = await v.window.showOpenDialog({
+          canSelectFolders: true,
+          canSelectFiles: false,
+          canSelectMany: false,
+          openLabel: '选择空目录',
+        })
+        if (dir?.[0]?.scheme === 'file') send({ path: dir[0].fsPath })
+        return
+      }
+      if (m.action !== 'submit' || typeof m.value !== 'string') return
+      const text = m.value
+      if (!prompt.input) return text === 'ok' ? text : undefined
+      if (!text.trim() || text.includes('\0') || text.length > 4096) throw Error('请输入有效内容')
+      if (op === 'reset' && !['soft', 'mixed', 'hard'].includes(text)) throw Error('请选择重置模式')
+      if (op === 'create') await this.repo.name(text)
+      if (op === 'tag') await this.repo.tagName(text)
+      if (op === 'worktree' && !isAbsolute(text)) throw Error('请输入绝对路径')
+      if (op === 'reword' && (text === prompt.initial || /[\r\n]/.test(text))) throw Error('请输入新标题')
+      return text
+    })
+    if (!answer) return
+    if (!this.valid(s)) throw Error('仓库已刷新，请重新确认操作')
+    if (prompt.input) value = op === 'reword' ? [answer, ...body].join('\n') : answer
     if (
-      op !== 'create' &&
-      op !== 'reset' &&
-      !(await confirm(this.repo.root + ' · ' + s.current + ' · ' + id + ' · ' + explanation, '执行'))
+      op === 'reset' &&
+      value === 'hard' &&
+      !(await this.ui.ask({
+        ...prompt,
+        input: undefined,
+        title: '确认 Hard 重置',
+        danger: true,
+        label: '丢弃并重置',
+        info: '工作区和暂存区的未提交改动可能永久丢失。确定执行 git reset --hard？',
+      }))
     )
       return
-    await this.run(() => this.repo.change(s, op, target, value))
+    await this.run(
+      () => this.repo.change(s, op, target, value, () => this.valid(s)),
+      prompt.title.replace(/…$/, ''),
+      [prompt.from, prompt.to, prompt.input && answer].filter(Boolean).join(' → '),
+    )
   }
-  private async run(fn: () => Promise<unknown>) {
+
+  private confirm(info: string, label = '确认', danger = true) {
+    return this.ui.ask({ title: '处理冲突', root: this.repo.root, info, label, danger })
+  }
+  private async run(fn: () => Promise<unknown>, title: string, detail: string, abort = false) {
     try {
       await fn()
+      this.notify(title + (abort ? '' : '成功'), detail, abort ? 'warning' : 'success')
     } catch (e) {
-      if (!(await this.repo.state()).conflicts.length) throw e
-      this.previous = ''
+      const now = await this.repo.state()
+      if (!now.conflicts.length) throw e
+      this.notify(title + '遇到冲突', diagnostic(e), 'warning')
+      this.previous = now.op + '|' + now.conflicts.join('\0')
+      if (!this.prompt && !this.ui.busy) void this.list().catch(showError)
     } finally {
       this.schedule()
     }
@@ -203,7 +244,7 @@ class Workspace {
       while (!this.disposed) {
         const { op, conflicts } = await this.repo.state()
         if (!op && !conflicts.length) {
-          void v.window.showInformationMessage('当前没有冲突')
+          this.notify('当前没有冲突', this.repo.root)
           return
         }
         conflicts.forEach((p) => this.known.add(p))
@@ -224,16 +265,18 @@ class Workspace {
             })
           items.push({ label: '中止 ' + op, description: '放弃本次操作', path: '', action: 'abort' })
         }
-        const pick = await v.window.showQuickPick(items, {
-          title: '冲突文件 · ' + basename(this.repo.root) + ' · ' + conflicts.length + ' 待解决',
-          ignoreFocusOut: false,
-        })
+        const pick = await this.ui.pick(
+          '冲突文件 · ' + conflicts.length + ' 待解决',
+          items,
+          (x) => x.label.replace('$(warning)', '⚠').replace('$(check)', '✓') + ' · ' + x.description,
+          this.repo.root,
+        )
         if (!pick) return
         if (pick.action !== 'file') {
           const abort = pick.action === 'abort'
-          if (!(await confirm(this.repo.root + ' · ' + pick.label + '？'))) continue
-          if (abort && !(await confirm('将丢弃本次冲突处理结果，确定中止？', '中止操作'))) continue
-          await this.run(() => this.repo.finish(op, abort, plan))
+          if (!(await this.confirm(this.repo.root + ' · ' + pick.label + '？'))) continue
+          if (abort && !(await this.confirm('将丢弃本次冲突处理结果，确定中止？', '中止操作'))) continue
+          await this.run(() => this.repo.finish(op, abort, plan), pick.label, op, abort)
           if (abort) for (const panel of this.editors.values()) panel.dispose()
           return
         }
@@ -249,13 +292,15 @@ class Workspace {
         const rebase = op === 'rebase'
         const left = rebase ? '变基基线' : '本地',
           right = rebase ? '重放提交' : '目标'
-        const choice = await v.window.showQuickPick(
+        const choice = await this.ui.pick(
+          name,
           [
             '三栏合并…',
             data.hasLeft ? '接受' + left + ' (Ours)' : '接受左侧删除',
             data.hasRight ? '接受' + right + ' (Theirs)' : '接受右侧删除',
           ],
-          { title: name },
+          String,
+          this.repo.root,
         )
         if (!choice) continue
         if (this.disposed) return
@@ -271,13 +316,12 @@ class Workspace {
           const l = choice.includes('Ours') || choice.includes('左侧')
           const text = data.selectedText(l ? 'left' : 'right')
           if (
-            !(await confirm(
+            !(await this.confirm(
               choice + (text === null ? '，将删除并暂存 ' : '，覆盖工作区并暂存 ') + name + '？',
             ))
           )
             continue
-          await data.apply(text, dirty)
-          this.schedule()
+          await this.run(() => data.apply(text, dirty), choice, name)
           continue
         }
         const panel = v.window.createWebviewPanel(
@@ -321,9 +365,10 @@ class Workspace {
                   : text === ''
                     ? '将保留空文件并暂存 '
                     : '将中栏结果写入并暂存 '
-              if (!(await confirm(prompt + name + '？', text === null ? '删除并暂存' : '应用'))) return
+              if (!(await this.confirm(prompt + name + '？', text === null ? '删除并暂存' : '应用'))) return
               if (ctrl.signal.aborted) return
               await data.apply(text, dirty, source === 'manual')
+              this.notify('合并结果已暂存', name)
               panel.dispose()
               this.schedule()
               await this.list()
@@ -332,7 +377,13 @@ class Workspace {
             }
           }
         }
-        const sub = panel.webview.onDidReceiveMessage((msg) => void receiveMerge(msg).catch(showError))
+        const sub = panel.webview.onDidReceiveMessage(
+          (msg) =>
+            void receiveMerge(msg).catch((error) => {
+              this.notify('合并失败', diagnostic(error), 'failure')
+              showError(error)
+            }),
+        )
         panel.onDidDispose(() => {
           ctrl.abort()
           sub.dispose()
@@ -367,6 +418,24 @@ export async function activate(context: v.ExtensionContext) {
   let openBranches = false
   let focusId = ''
   let interval: NodeJS.Timeout | undefined
+  const notices: Notice[] = []
+  const post = (data: object) => {
+    void view?.webview.postMessage(data)
+  }
+  const ui = new Prompts(post, async () => {
+    if (!view?.visible) await v.commands.executeCommand('jetgit.log.focus')
+    if (!view) throw Error('请先打开 JetGit 面板')
+  })
+  function notify(title: string, detail: string, kind: Notice['kind'] = 'success') {
+    const time = new Date().toTimeString().slice(0, 5)
+    notices.unshift({ title, detail, kind, time })
+    post({ type: 'notices', notices })
+    if (kind === 'success') post({ type: 'toast', message: title })
+  }
+  function failure(e: unknown) {
+    notify('操作失败', diagnostic(e), 'failure')
+    showError(e)
+  }
   const content = new Map<string, string>()
   subs.push(
     v.workspace.registerTextDocumentContentProvider('jetgit', {
@@ -431,13 +500,14 @@ export async function activate(context: v.ExtensionContext) {
       details = undefined
       void view.webview.postMessage({ type: 'log', data: state, openBranches, focusId })
       if (focusId && !state.commits.some((c) => c.id === focusId))
-        void v.window.showInformationMessage('目标提交不在已加载的历史中，请加载更多记录')
+        post({ type: 'toast', message: '目标提交不在已加载的历史中，请加载更多记录' })
       focusId = ''
     } catch (e) {
-      if (n === seq && view?.visible) void view.webview.postMessage({ type: 'empty', message: String(e) })
+      if (n === seq && view?.visible) void view.webview.postMessage({ type: 'empty', message: diagnostic(e) })
     }
   }
   function select(w?: Workspace) {
+    ui.close()
     endComparison()
     selected = w
     focusId = ''
@@ -458,9 +528,9 @@ export async function activate(context: v.ExtensionContext) {
     }
     try {
       await w.repo.fetch(silent)
-      if (!silent) void v.window.showInformationMessage('Fetch 完成 · ' + basename(w.repo.root))
+      if (!silent) notify('Fetch 完成', w.repo.root)
     } catch (e) {
-      if (!silent) showError(e)
+      if (!silent) failure(e)
     } finally {
       activeFetch.delete(w)
       if (w === selected) void refresh()
@@ -471,9 +541,11 @@ export async function activate(context: v.ExtensionContext) {
     if (automatic()) interval = setInterval(() => void fetchNow(true), minutes() * 60000)
   }
   async function settings() {
-    const choice = await v.window.showQuickPick(
+    const choice = await ui.pick(
+      autoText(),
       ['立即 Fetch', automatic() ? '关闭自动获取' : '开启自动获取', '设置间隔（分钟）', '打开设置'],
-      { title: autoText() },
+      String,
+      selected?.repo.root,
     )
     if (!choice) return
     if (choice === '立即 Fetch') return fetchNow()
@@ -482,14 +554,24 @@ export async function activate(context: v.ExtensionContext) {
       return
     }
     if (choice.startsWith('设置')) {
-      const value = await v.window.showInputBox({
-        title: '自动获取间隔（分钟）',
-        value: String(minutes()),
-        validateInput: (s) =>
-          Number(s) >= 1 && Number(s) <= 35791 ? undefined : '请输入 1 到 35791 之间的数字',
-      })
-      if (value) await config().update('intervalMinutes', Number(value), v.ConfigurationTarget.Workspace)
+      const value = await ui.ask(
+        {
+          title: '自动获取间隔（分钟）',
+          root: selected?.repo.root ?? '',
+          input: 'minutes',
+          initial: String(minutes()),
+        },
+        async (m) => {
+          if (m.action !== 'submit') return
+          if (typeof m.value !== 'string' || !(Number(m.value) >= 1 && Number(m.value) <= 35791))
+            throw Error('请输入 1 到 35791 之间的数字')
+          return m.value
+        },
+      )
+      if (!value) return
+      await config().update('intervalMinutes', Number(value), v.ConfigurationTarget.Workspace)
     } else await config().update('enabled', !automatic(), v.ConfigurationTarget.Workspace)
+    notify('AutoFetch 设置已更新', autoText())
   }
   function virtual(path: string, text: string) {
     const uri = v.Uri.from({ scheme: 'jetgit', path: '/' + path, query: randomBytes(12).toString('hex') })
@@ -550,23 +632,24 @@ export async function activate(context: v.ExtensionContext) {
   ) {
     if (w !== selected || w.disposed) return
     if (!files.length) {
-      void v.window.showInformationMessage(title + ' · 没有文件差异')
+      post({ type: 'toast', message: title + ' · 没有文件差异' })
       return
     }
-    const choice = await v.window.showQuickPick(
-      files.map((file) => ({
-        label: file.status + '  ' + file.path,
-        description: file.old !== file.path ? file.old : '',
-        file,
-      })),
-      { title, matchOnDescription: true, placeHolder: '选择文件查看只读差异' },
+    const choice = await ui.pick(
+      title + ' · 选择文件查看只读差异',
+      files,
+      (file) => file.status + '  ' + file.path + (file.old !== file.path ? ' ← ' + file.old : ''),
+      w.repo.root,
     )
-    if (choice) await showDiff(w, choice.file, left, right, title)
+    if (choice) await showDiff(w, choice, left, right, title)
   }
   async function commitAction(w: Workspace, s: LogData, c: Commit, op: Operation) {
     const id = c.id,
       short = id.slice(0, 9)
     switch (op) {
+      case 'copy':
+        await v.env.clipboard.writeText(id)
+        return notify('已复制修订号', id)
       case 'working':
         return compareFiles(w, id, undefined, short + ' → 工作树')
       case 'context': {
@@ -574,22 +657,35 @@ export async function activate(context: v.ExtensionContext) {
         await v.env.clipboard.writeText(
           [id, d.body, ...d.files.map((f) => f.status + '  ' + f.path)].join('\n'),
         )
-        void v.window.showInformationMessage('已复制修订号、提交消息和变更文件列表，可粘贴到智能体对话')
+        notify('已复制智能体上下文', short)
         return
       }
       case 'patch': {
         const patch = await w.repo.patch(id, c.parents[0])
         if (!patch.length) throw Error('该提交没有可导出的补丁')
+        if (
+          !(await ui.ask({
+            title: '创建补丁',
+            root: w.repo.root,
+            to: short + ' · ' + c.title,
+            info: '将所选提交的变更导出为补丁文件。',
+            label: '选择保存位置…',
+          }))
+        )
+          return
         const file = await v.window.showSaveDialog({
           defaultUri: v.Uri.joinPath(w.source.rootUri, short + '.patch'),
           filters: { Patch: ['patch'] },
         })
-        if (file?.scheme === 'file') await v.workspace.fs.writeFile(file, patch)
+        if (file?.scheme === 'file') {
+          await v.workspace.fs.writeFile(file, patch)
+          notify('补丁已保存', file.fsPath)
+        }
         return
       }
       case 'browse': {
         const files = await w.repo.tree(id)
-        const path = await v.window.showQuickPick(files, { title: '修订版 ' + short + ' · 选择文件' })
+        const path = await ui.pick('修订版 ' + short + ' · 选择文件', files, String, w.repo.root)
         if (!path) return
         const uri = virtual(path, await w.repo.content(id, path))
         try {
@@ -605,7 +701,7 @@ export async function activate(context: v.ExtensionContext) {
         const ids =
           op === 'parent' ? c.parents : s.commits.filter((x) => x.parents.includes(id)).map((x) => x.id)
         const next =
-          ids.length === 1 ? ids[0] : await v.window.showQuickPick(ids, { title: caption(op, id, s.current) })
+          ids.length === 1 ? ids[0] : await ui.pick(caption(op, id, s.current), ids, String, w.repo.root)
         if (!next || w !== selected) return
         if (!s.commits.some((x) => x.id === next)) count += 250
         focusId = next
@@ -615,21 +711,29 @@ export async function activate(context: v.ExtensionContext) {
       case 'reword':
         if (op === 'reword' && id === s.head) break
         if (
-          !(await confirm(
-            w.repo.root +
-              ' · ' +
-              s.current +
-              ' · 从 ' +
-              short +
-              ' 开始重写历史。将在集成终端打开 Git 序列编辑器。' +
-              (op === 'reword' ? '请把该提交的 pick 改为 reword 并保存。' : ''),
-            '开始变基',
-          ))
+          !(await ui.ask({
+            title: '交互式变基',
+            root: w.repo.root,
+            from: s.current,
+            to: short + ' · ' + c.title,
+            info:
+              '从该提交开始重写历史，将在终端打开 Git 序列编辑器。' +
+              (op === 'reword' ? '请将该提交的 pick 改为 reword 并保存。' : ''),
+            label: '开始变基',
+            danger: true,
+          }))
         )
           return
         await w.repo.exclusive(async () => {
           const now = await w.repo.overview()
-          if (w !== selected || now.head !== s.head || now.current !== s.current || now.locked)
+          if (
+            !w.valid(s) ||
+            now.op ||
+            now.conflicts.length ||
+            now.head !== s.head ||
+            now.current !== s.current ||
+            now.locked
+          )
             throw Error('仓库状态已变化，请刷新')
           await w.repo.checkHistory(now, id)
           await w.repo.requireClean()
@@ -658,6 +762,7 @@ export async function activate(context: v.ExtensionContext) {
             },
           })
           terminal.show()
+          notify('已打开交互式变基终端', short)
         })
         return
     }
@@ -665,7 +770,10 @@ export async function activate(context: v.ExtensionContext) {
   }
   async function receive(m: any) {
     if (!m || typeof m.type !== 'string') return
+    if (m.type === 'prompt') return ui.receive(m)
     if (m.type === 'ready') {
+      ui.ready()
+      post({ type: 'notices', notices })
       endComparison()
       return refresh()
     }
@@ -699,6 +807,9 @@ export async function activate(context: v.ExtensionContext) {
     const c = s.commits.find((x) => x.id === m.id)
     const ref = s.refs.find((x) => x.full === m.ref)
     switch (m.type) {
+      case 'clearNotices':
+        notices.length = 0
+        return post({ type: 'notices', notices })
       case 'refresh':
         return refresh()
       case 'repo':
@@ -740,6 +851,27 @@ export async function activate(context: v.ExtensionContext) {
         if (ref && m.op === 'compare' && s.head)
           return startComparison(w, ref, { name: s.current, full: 'HEAD', oid: s.head, remote: false })
         if (ref && m.op === 'working') return compareFiles(w, ref.oid, undefined, ref.name + ' → 工作树')
+        if (ref && m.op === 'pushBranch') {
+          try {
+            const detail = await pushDialog(
+              ui,
+              w.repo,
+              s,
+              ref,
+              () => w.valid(s),
+              (file, left, right) => showDiff(w, file, left, right, '推送预览'),
+            )
+            if (detail) {
+              notify('推送成功', detail)
+              await refresh()
+            }
+          } catch (e) {
+            notify('推送失败', ref.name + ' · ' + diagnostic(e), 'failure')
+            showError(e)
+            await refresh()
+          }
+          return
+        }
         if (ref && branchOps.includes(m.op)) return w.action(s, m.op, ref)
         return
       case 'commit':
@@ -772,15 +904,17 @@ export async function activate(context: v.ExtensionContext) {
     v.window.registerWebviewViewProvider('jetgit.log', {
       resolveWebviewView(panel) {
         view = panel
-        const listener = panel.webview.onDidReceiveMessage((m) => void receive(m).catch(showError))
+        const listener = panel.webview.onDidReceiveMessage((m) => void receive(m).catch(failure))
         const visible = panel.onDidChangeVisibility(() => {
           if (panel.visible) void refresh()
+          else ui.close()
         })
         panel.onDidDispose(() => {
           listener.dispose()
           visible.dispose()
           if (view === panel) {
             endComparison()
+            ui.close()
             view = undefined
             read.abort()
             detailRead.abort()
@@ -802,15 +936,18 @@ export async function activate(context: v.ExtensionContext) {
     conflicts: async () => selected?.list(),
   }
   for (const [id, fn] of Object.entries(commands))
-    subs.push(v.commands.registerCommand('jetgit.' + id, guard(fn)))
+    subs.push(v.commands.registerCommand('jetgit.' + id, () => void fn().catch(failure)))
   function add(r: GitRepository) {
     if (r.rootUri.scheme !== 'file' || work.has(r)) return
-    const w = new Workspace(
+    const w: Workspace = new Workspace(
       r,
       () => {
         if (selected === w) void refresh()
       },
       context.extensionUri,
+      ui,
+      (s) => selected === w && state?.token === s.token && !w.disposed,
+      notify,
       api.git?.path,
     )
     work.set(r, w)
@@ -834,6 +971,7 @@ export async function activate(context: v.ExtensionContext) {
     }),
     new v.Disposable(() => {
       endComparison()
+      ui.close()
       clearInterval(interval)
       read.abort()
       detailRead.abort()

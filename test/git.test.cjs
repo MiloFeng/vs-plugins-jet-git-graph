@@ -680,3 +680,197 @@ for (const op of ['pullMerge', 'pullRebase', 'switch'])
     assert.equal(after.current, op === 'switch' ? 'feature/x' : 'main')
     if (op === 'switch') assert.equal(await r.upstream('feature/x'), 'team/origin\0refs/heads/feature/x')
   })
+
+const { pushDefaults, previewPush, executePush, pushDialog } = require('../.build/push')
+const { Prompts } = require('../.build/prompts')
+
+async function pushFixture(t) {
+  const f = await fixture(t)
+  const { g, r, id, commit, root } = f
+  await g('remote', 'add', 'team/origin', path.join(root, 'isolated.git'))
+  await g('remote', 'add', 'origin', path.join(root, 'other.git'))
+  await g('update-ref', 'refs/remotes/team/origin/main', id)
+  const tip = await commit('new', 'b.js')
+  await g('branch', 'topic')
+  await g('switch', '-c', 'other', id)
+  const state = await r.overview()
+  const ref = state.refs.find((x) => x.name === 'topic')
+  // Intercept every push, including force-with-lease. Tests never write to a remote.
+  const calls = []
+  const git = r.git.bind(r)
+  r.git = async (args, ...rest) => {
+    if (args.includes('push')) {
+      calls.push(args)
+      return ''
+    }
+    return git(args, ...rest)
+  }
+  return { ...f, state, ref, tip, calls }
+}
+
+test('分支推送预览、默认上游、空历史新建与危险参数边界', async (t) => {
+  const { r, ref, state, id, tip, g, calls } = await pushFixture(t)
+  const preview = (target) => previewPush(r, state, ref, 'team/origin', target)
+  assert.equal((await pushDefaults(r, state, ref)).remote, 'origin')
+  for (const bad of ['', 'HEAD', '-bad', '@{-1}', 'a..b', 'a b', 'x\0y']) await assert.rejects(preview(bad))
+  await assert.rejects(previewPush(r, state, ref, 'bad', 'topic'))
+  const fresh = await preview('new/path')
+  assert.equal(fresh.base, id)
+  assert.deepEqual(
+    fresh.commits.map((c) => c.id),
+    [tip],
+  )
+  assert.deepEqual(
+    fresh.files.map((f) => f.path),
+    ['b.js'],
+  )
+  await executePush(r, state, fresh, false, () => true)
+  assert.deepEqual(calls.pop(), [
+    'push',
+    '--no-force',
+    '--no-follow-tags',
+    '--recurse-submodules=no',
+    '-u',
+    '--',
+    'team/origin',
+    'refs/heads/topic:refs/heads/new/path',
+  ])
+  const shared = state.refs.find((x) => x.name === 'other')
+  const empty = await previewPush(r, state, shared, 'team/origin', 'new')
+  assert.equal(empty.commits.length, 0)
+  await executePush(r, state, empty, false, () => true)
+  await assert.rejects(
+    executePush(r, state, await previewPush(r, state, shared, 'team/origin', 'main'), false, () => true),
+    /没有待推送/,
+  )
+  await g('branch', '--set-upstream-to=team/origin/main', 'topic')
+  const up = await pushDefaults(r, state, ref)
+  assert.equal(up.remote, 'team/origin')
+  assert.equal(up.target, 'main')
+  await executePush(r, state, await preview('new'), false, () => true)
+  assert.ok(!calls.pop().includes('-u'))
+  assert.equal((await r.overview()).current, 'other')
+})
+
+test('拒绝失效票据、变化的本地分支与上游，租约始终固定为预览时的目标 OID', async (t) => {
+  const { r, state, ref, id, g, calls, tip } = await pushFixture(t)
+  const preview = await previewPush(r, state, ref, 'team/origin', 'main')
+  await assert.rejects(
+    executePush(r, state, preview, false, () => false),
+    /已变化/,
+  )
+  await g('update-ref', 'refs/remotes/team/origin/main', tip)
+  await executePush(r, state, preview, true, () => true)
+  assert.deepEqual(calls.pop(), [
+    'push',
+    '--force-with-lease=refs/heads/main:' + id,
+    '--no-follow-tags',
+    '--recurse-submodules=no',
+    '--',
+    'team/origin',
+    tip + ':refs/heads/main',
+  ])
+  await g('branch', '--set-upstream-to=team/origin/main', 'topic')
+  await assert.rejects(
+    executePush(r, state, preview, true, () => true),
+    /上游/,
+  )
+  await g('update-ref', 'refs/heads/topic', id)
+  await assert.rejects(
+    executePush(r, state, preview, true, () => true),
+    /本地分支/,
+  )
+  assert.equal(calls.length, 0)
+})
+
+test('强推二次确认绑定新票据，取消、过期响应及重复提交不执行写入', async (t) => {
+  const { r, state, ref, calls } = await pushFixture(t)
+  const messages = []
+  const ui = new Prompts(
+    (m) => messages.push(m),
+    async () => {},
+  )
+  const waitFor = async (predicate) => {
+    for (let i = 0; i < 300; i++) {
+      const msg = messages.find(predicate)
+      if (msg) return msg
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    assert.fail('未收到弹窗消息')
+  }
+  for (const action of ['cancel', 'submit']) {
+    messages.length = 0
+    const done = pushDialog(
+      ui,
+      r,
+      state,
+      ref,
+      () => true,
+      async () => {},
+    )
+    const { key } = await waitFor((m) => m.type === 'prompt')
+    const preview = { key, action: 'preview', remote: 'team/origin', target: 'main', seq: 1 }
+    await Promise.all([ui.receive(preview), ui.receive({ ...preview, target: 'new', seq: 2 })])
+    await ui.receive({ key, action: 'force', seq: 1 })
+    assert.equal(messages.filter((m) => m.type === 'prompt').length, 1)
+    await ui.receive({ key, action: 'force', seq: 2 })
+    const danger = await waitFor((m) => m.prompt?.danger)
+    assert.notEqual(danger.key, key)
+    assert.match(danger.prompt.to, /team\/origin\/new/)
+    await ui.receive({ key, action: 'submit', value: 'ok' })
+    assert.equal(calls.length, 0)
+    const msg = { key: danger.key, action, value: 'ok' }
+    await Promise.all([ui.receive(msg), ui.receive(msg)])
+    await done
+    assert.equal(calls.length, action === 'submit' ? 1 : 0)
+    if (calls.length) assert.ok(calls[0].includes('--force-with-lease=refs/heads/new:'))
+  }
+})
+
+test('预览后刷新导致的过期提交关闭推送弹窗并报告失败', async (t) => {
+  const { r, state, ref, calls } = await pushFixture(t)
+  let valid = true
+  const messages = []
+  const ui = new Prompts(
+    (m) => messages.push(m),
+    async () => {},
+  )
+  const done = pushDialog(
+    ui,
+    r,
+    state,
+    ref,
+    () => valid,
+    async () => {},
+  )
+  for (let i = 0; i < 200 && !messages.length; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+  const { key } = messages[0]
+  await ui.receive({ key, action: 'preview', remote: 'team/origin', target: 'main', seq: 1 })
+  valid = false
+  await ui.receive({ key, action: 'submit', seq: 1 })
+  await assert.rejects(done, /刷新/)
+  assert.equal(messages.at(-1).type, 'dismiss')
+  assert.equal(calls.length, 0)
+})
+
+test('临时本地裸仓库只接收指定分支，不跟随标记，新分支绑定上游且不切换工作区', async (t) => {
+  const { r, root, g, commit } = await fixture(t)
+  const bare = path.join(root, 'test.git')
+  await g('init', '--bare', bare)
+  await g('remote', 'add', 'team/origin', bare)
+  await g('config', 'push.followTags', 'true')
+  await g('tag', '-a', 'local-tag', '-m', 'private')
+  await g('branch', 'topic')
+  await commit('new content')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'topic')
+  const plan = await previewPush(r, s, ref, 'team/origin', 'review/topic')
+  assert.equal(plan.files[0].status, 'A')
+  await executePush(r, s, plan, false, () => true)
+  assert.equal(await r.upstream('topic'), 'team/origin\0refs/heads/review/topic')
+  assert.equal((await r.overview()).current, 'main')
+  assert.equal(
+    (await g('--git-dir=' + bare, 'for-each-ref', '--format=%(refname)')).trim(),
+    'refs/heads/review/topic',
+  )
+})

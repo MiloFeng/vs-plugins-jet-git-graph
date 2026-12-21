@@ -16,33 +16,19 @@ export const branchOps = [
   'working',
   'rebase',
   'merge',
+  'pushBranch',
   'worktree',
   'pullRebase',
   'pullMerge',
   'deleteBranch',
 ] as const
-export const commitOps = [
-  'copy',
-  'context',
-  'patch',
-  'pick',
-  'detach',
-  'browse',
-  'working',
-  'reset',
-  'revert',
-  'undo',
-  'reword',
-  'fixup',
-  'squash',
-  'drop',
-  'interactive',
-  'push',
-  'create',
-  'tag',
-  'child',
-  'parent',
+export const commitGroups = [
+  ['读取与导航', ['copy', 'context', 'browse', 'working', 'parent', 'child']],
+  ['应用变更', ['patch', 'pick', 'detach', 'reset', 'revert', 'undo']],
+  ['历史改写', ['reword', 'fixup', 'squash', 'drop', 'interactive', 'push']],
+  ['引用与跳转', ['create', 'tag']],
 ] as const
+export const commitOps = commitGroups.flatMap(([, ops]) => [...ops])
 export type Operation = (typeof branchOps)[number] | (typeof commitOps)[number]
 export function caption(op: Operation, target: string, current: string) {
   return {
@@ -53,6 +39,7 @@ export function caption(op: Operation, target: string, current: string) {
     working: '显示与工作树的差异',
     rebase: '将 ' + current + ' 变基到 ' + target,
     merge: '将 ' + target + ' 合并到 ' + current + ' 中',
+    pushBranch: '推送…',
     worktree: '从 ' + target + ' 新建工作树…',
     pullRebase: '使用“变基”拉入 ' + current,
     pullMerge: '使用“合并”拉入 ' + current,
@@ -85,6 +72,7 @@ export type Overview = {
   op: string
   conflicts: string[]
   recent: string[]
+  remotes: string[]
 }
 export type LogData = Overview & {
   repos: string[]
@@ -230,4 +218,19 @@ export function isMergeData(value: unknown): value is MergeData {
       valid(b.left.start, b.left.end, left) &&
       valid(b.right.start, b.right.end, right),
   )
+}
+
+export type Notice = { kind: 'success' | 'failure' | 'warning'; title: string; detail: string; time: string }
+export type Prompt = {
+  title: string
+  root: string
+  label?: string
+  from?: string
+  to?: string
+  info?: string
+  danger?: boolean
+  input?: 'create' | 'tag' | 'reword' | 'worktree' | 'minutes' | 'reset'
+  initial?: string
+  options?: string[]
+  push?: { local: string; remotes: string[]; remote: string; target: string }
 }
