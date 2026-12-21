@@ -1,5 +1,21 @@
 # Changelog / 更新日志
 
+## 2.0.0 · 2026-12-21
+
+### English
+
+- Preview a local branch push, edit the remote destination and inspect per-commit file diffs. Push the reviewed commit and preserve existing upstream settings even with restricted fetch refspecs.
+- Allow a separately confirmed force push with an explicit lease, including after a local rollback. The commit menu still supports fast-forward pushes only.
+- Review operation results across repositories in the session notification timeline. Use in-panel dialogs with Enter and input method support.
+- Reject stale confirmations when a different conflict operation has started, even if HEAD and the branch name are unchanged.
+
+### 简体中文
+
+- 本地分支支持推送预览，可修改目标远端和分支，按提交查看文件差异。推送锁定已预览的提交，限制 Fetch 范围时也保留已有上游。
+- 分支推送支持单独确认的强制推送，通过显式租约校验远端版本，覆盖本地回退场景。提交菜单仍只允许快进推送。
+- 新增跨仓库的会话通知时间线。面板输入弹窗支持回车提交，并防止输入法组词和长按回车误触。
+- 即使 HEAD 和分支名相同，切换冲突操作后也会拒绝旧的继续或中止确认。
+
 ## 1.2.3
 
 - **EN** — Allow fast-forward pushes across merges. Handle remote names containing slashes and Windows-style relative paths in comparisons. Disable branch changes during conflicts and clarify detached HEAD and empty branch lists.

@@ -1,5 +1,5 @@
 import { button, el, svg } from './dom'
-import { Commit, Ref, Details, graph } from './model'
+import { Commit, Ref, Details, FileChange, graph } from './model'
 
 export function commitRows(
   commits: Commit[],
@@ -66,9 +66,26 @@ export function commitRows(
 }
 
 export function renderDetails(detail: HTMLElement, c: Commit, d: Details, diff: (index: number) => void) {
+  const tree = fileTree(d.files, diff)
+  const meta = el('div', 'meta')
+  meta.append(
+    el('strong', '', c.id.slice(0, 9) + '  ·  ' + c.author),
+    el('div', 'muted', c.email + ' · ' + new Date(c.date).toLocaleString()),
+    el('p', '', d.body.trim()),
+    el('div', 'muted', d.branches.join('  ·  ')),
+  )
+  detail.replaceChildren(
+    el('div', 'tools', '变更文件  ' + d.files.length + '    ·    单击查看 Diff'),
+    tree,
+    meta,
+  )
+}
+
+export function fileTree(files: FileChange[], diff: (index: number) => void, counts = false) {
+  const totals = new Map<HTMLElement, number>()
   const tree = el('div', 'scroll files'),
     dirs = new Map<string, HTMLElement>([['', tree]])
-  d.files.forEach((file, index) => {
+  files.forEach((file, index) => {
     const parts = file.path.split('/'),
       name = parts.pop()
     let key = '',
@@ -83,19 +100,11 @@ export function renderDetails(detail: HTMLElement, c: Commit, d: Details, diff: 
         dirs.set(key, folder)
       }
       parent = dirs.get(key)!
+      if (counts) totals.set(parent, (totals.get(parent) ?? 0) + 1)
     }
     parent.append(button(file.status + '   ' + name, () => diff(index), 'file ' + file.status, file.path))
   })
-  const meta = el('div', 'meta')
-  meta.append(
-    el('strong', '', c.id.slice(0, 9) + '  ·  ' + c.author),
-    el('div', 'muted', c.email + ' · ' + new Date(c.date).toLocaleString()),
-    el('p', '', d.body.trim()),
-    el('div', 'muted', d.branches.join('  ·  ')),
-  )
-  detail.replaceChildren(
-    el('div', 'tools', '变更文件  ' + d.files.length + '    ·    单击查看 Diff'),
-    tree,
-    meta,
-  )
+  for (const [folder, count] of totals)
+    folder.firstElementChild?.append(el('small', '', '  ' + count + ' 个文件'))
+  return tree
 }

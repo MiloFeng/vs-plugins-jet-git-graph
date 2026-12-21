@@ -1,7 +1,20 @@
-import { app, button, el, vscode } from './dom'
+import { dialogMessage } from './dialogView'
+import { app, button, el, svg, vscode } from './dom'
 import { commitRows, renderDetails } from './historyView'
 import { comparisonView } from './compareView'
-import { LogData, Ref, Details, FileChange, Commit, branchOps, commitOps, caption, groups } from './model'
+import {
+  LogData,
+  Ref,
+  Details,
+  FileChange,
+  Commit,
+  Notice,
+  branchOps,
+  commitOps,
+  commitGroups,
+  caption,
+  groups,
+} from './model'
 let s: LogData,
   chosen = '',
   popup: HTMLElement | undefined,
@@ -31,6 +44,64 @@ treeTools.append(search)
 tree.append(treeTools, refs)
 middle.append(filters, log)
 columns.append(tree, middle, detail)
+const banner = el('div', 'warning-banner')
+const panel = el('section', 'notice-panel')
+function bellIcon() {
+  const icon = svg('svg', {
+    width: 17,
+    height: 17,
+    viewBox: '0 0 24 24',
+    stroke: 'currentColor',
+    fill: 'none',
+    'stroke-width': 1.7,
+  })
+  icon.append(svg('path', { d: 'M5 10a7 7 0 0 1 14 0v4l2 4H3l2-4z M10 20a2 2 0 0 0 4 0' }))
+  return icon
+}
+let notices: Notice[] = [],
+  showing = false
+const toast = el('div', 'toast')
+toast.setAttribute('role', 'status')
+toast.setAttribute('aria-live', 'polite')
+document.body.append(toast)
+let timer: number | undefined
+function flash(text: string) {
+  clearTimeout(timer)
+  toast.textContent = text
+  timer = window.setTimeout(() => (toast.textContent = ''), 2400)
+}
+function timeline() {
+  const bar = el('div', 'tools', '通知 · 时间线')
+  const clear = button('全部清除', () => send('clearNotices'))
+  clear.disabled = !notices.length
+  bar.append(el('span', 'grow'), clear)
+  const list = el('div', 'scroll')
+  for (const n of notices) {
+    const row = el('div', 'notice ' + n.kind)
+    row.append(
+      el('span', '', n.kind === 'success' ? '✓' : n.kind === 'warning' ? '⚠' : '×'),
+      el('strong', '', n.title),
+      el('time', '', n.time),
+      el('div', 'muted', n.detail),
+    )
+    list.append(row)
+  }
+  if (!notices.length) {
+    const empty = el('div', 'placeholder', '暂无通知。本次会话的操作结果将显示在这里。')
+    empty.prepend(bellIcon())
+    list.append(empty)
+  }
+  panel.replaceChildren(bar, list)
+}
+function toggleNotices(open: boolean) {
+  showing = open
+  if (open) {
+    leaveComparison()
+    timeline()
+  }
+  columns.replaceChildren(tree, middle, open ? panel : detail)
+  renderHeader()
+}
 function close() {
   menu?.remove()
   popup?.remove()
@@ -52,7 +123,34 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) close()
 })
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') close()
+  if (e.key === 'Escape') {
+    if (menu || popup) {
+      const picker = !!popup
+      close()
+      if (picker) header.querySelector<HTMLButtonElement>('.branch')?.focus()
+    } else leaveComparison()
+    return
+  }
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+  const box = menu?.contains(e.target as Node) ? menu : popup
+  if (!box) return
+  const rows = [
+    ...box.querySelectorAll<HTMLButtonElement>(box === menu ? 'button:enabled' : '[data-ref]'),
+  ].filter((n) => n.offsetHeight)
+  if (!rows.length) return
+  e.preventDefault()
+  const i = rows.indexOf(document.activeElement as HTMLButtonElement)
+  if (box === popup) {
+    menu?.remove()
+    menu = undefined
+  }
+  rows[
+    i < 0
+      ? e.key === 'ArrowUp'
+        ? rows.length - 1
+        : 0
+      : (i + (e.key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length
+  ].focus()
 })
 function position(box: HTMLElement, x: number, y: number) {
   document.body.append(box)
@@ -72,7 +170,15 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
   menu?.remove()
   menu = el('div', 'popup menu')
   menu.tabIndex = -1
-  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const trigger = e.currentTarget as HTMLElement
+  const rect = trigger.getBoundingClientRect()
+  menu.onkeydown = (ev) => {
+    if (ev.key === 'ArrowLeft' && popup) {
+      menu?.remove()
+      menu = undefined
+      trigger.focus()
+    }
+  }
   if (pair) {
     menu.classList.add('pair')
     const [left, right] = selection
@@ -98,7 +204,11 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
     }
   } else {
     const current = ref && !ref.remote && ref.name === s.current
+    const locked = !!(s.op || s.locked || s.conflicts.length)
     for (const op of ref ? branchOps : commitOps) {
+      if (op === 'pushBranch' && ref?.remote) continue
+      const group = c && commitGroups.find(([, ops]) => ops[0] === op)
+      if (group) menu.append(el('div', 'menu-label', group[0]))
       if (ref && !ref.remote && (op === 'pullRebase' || op === 'pullMerge')) continue
       const label =
         c && op === 'working'
@@ -107,10 +217,17 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
             ? '新建分支…'
             : caption(op, ref?.name ?? c!.id.slice(0, 9), s.current)
       const item = button(label, () => {
+        const origin = popup ? header.querySelector<HTMLButtonElement>('.branch') : trigger
         close()
+        origin?.focus({ preventScroll: true })
         send(ref ? 'branch' : 'commit', { ref: ref?.full, id: c?.id, op })
       })
-      const blocked = ref && (s.op || s.locked || s.conflicts.length) && op !== 'compare' && op !== 'working'
+      item.prepend(el('span', 'menu-dot'))
+      if (['reset', 'undo', 'drop', 'interactive', 'deleteBranch'].includes(op)) item.classList.add('danger')
+      const blocked =
+        locked &&
+        !['compare', 'working', 'copy', 'context', 'patch', 'parent', 'child', 'browse'].includes(op)
+      const noRemote = op === 'pushBranch' && !s.remotes?.length
       const disabled = ref
         ? (current && ['switch', 'switchRebase', 'compare', 'merge', 'rebase'].includes(op)) ||
           (op === 'deleteBranch' && (current || ref.remote)) ||
@@ -120,38 +237,37 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
           (op === 'undo' && (s.head !== c!.id || c!.parents.length !== 1)) ||
           (['pick', 'revert'].includes(op) && c!.parents.length > 1)
       if (
+        noRemote ||
         blocked ||
         disabled ||
         (c &&
           ((op === 'drop' && c.parents.length !== 1) ||
-            (['undo', 'reword', 'fixup', 'squash', 'drop', 'interactive', 'push'].includes(op) &&
+            (['reset', 'undo', 'reword', 'fixup', 'squash', 'drop', 'interactive', 'push'].includes(op) &&
               (s.current === 'HEAD' || s.op || s.conflicts.length))))
       ) {
         item.disabled = true
         item.title = blocked
           ? '请先完成当前 Git 操作或解决冲突'
-          : op === 'child'
-            ? '当前已加载的记录中没有子提交'
-            : '当前选择不支持此操作'
+          : noRemote
+            ? '当前仓库未配置远端'
+            : op === 'child'
+              ? '当前已加载的记录中没有子提交'
+              : '当前选择不支持此操作'
       }
-      if (
-        [
-          'compare',
-          'rebase',
-          'worktree',
-          'pullRebase',
-          'deleteBranch',
-          'detach',
-          'reset',
-          'reword',
-          'tag',
-          'child',
-        ].includes(op) ||
-        (c && op === 'create')
-      )
+      if (item.disabled && !blocked && !noRemote) {
+        if (op === 'parent') item.title = '根提交没有父提交'
+        else if (op === 'undo') item.title = '仅可撤消有一个父提交的 HEAD'
+        else if (op === 'deleteBranch') item.title = '仅可删除非当前本地分支'
+        else if (current) item.title = '当前分支不支持该操作'
+        else if (!s.head) item.title = '仓库尚无当前提交'
+        else if (c && c.parents.length > 1) item.title = '合并提交不支持该操作'
+        else if (s.current === 'HEAD') item.title = '请先切换到本地分支'
+      }
+      if (ref && ['compare', 'rebase', 'pushBranch', 'worktree', 'pullRebase', 'deleteBranch'].includes(op))
         menu.append(el('hr'))
       menu.append(item)
     }
+    if (ref && locked) menu.append(el('div', 'menu-label warn', '分支写操作已暂停，请先完成操作或解决冲突'))
   }
   const bounds = popup?.getBoundingClientRect()
   position(menu, bounds?.right ?? (pair ? rect.right : e.clientX), bounds ? rect.top : e.clientY)
@@ -165,6 +281,7 @@ function choose(e: MouseEvent, ref: Ref) {
       ? selection.filter((x) => x !== ref.full)
       : [...selection.slice(-1), ref.full]
     highlight()
+    if (selection.length === 2) flash('已选择 2 个分支，可右键打开比较')
     if (selection.length < 2) send('filter', { ref: selection[0] ?? '' })
   } else {
     selection = [ref.full]
@@ -215,12 +332,14 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
         parent = remotes.get(remote)!
       }
       const b = button(
-        (r.remote ? '↳  ' : r.name === s.current ? '◆  ' : '⑂  ') +
-          (remote ? r.name.slice(remote.length + 1) : r.name),
+        (r.remote && dropdown ? '↳  ' : '') + (remote ? r.name.slice(remote.length + 1) : r.name),
         (e) => (dropdown ? actions(e, r) : choose(e, r)),
         '',
         r.full,
       )
+      const current = !r.remote && r.name === s.current
+      b.prepend(el('span', 'menu-dot ' + (current ? 'current' : r.remote ? 'purple' : '')))
+      if (current) b.append(el('small', 'current-label', '当前'))
       b.dataset.ref = r.full
       b.oncontextmenu = (e) =>
         actions(e, r, undefined, !dropdown && selection.length === 2 && selection.includes(r.full))
@@ -279,15 +398,27 @@ function renderHeader() {
   repos.title = s.repos[s.index]
   repos.onchange = () => send('repo', { index: repos.selectedIndex })
   header.append(repos, el('span', 'grow'))
+  banner.replaceChildren()
   if (s.op || s.conflicts.length)
-    header.append(
-      button('⚠ ' + (s.op || '冲突') + ' · ' + s.conflicts.length, () => send('conflicts'), 'warn'),
+    banner.append(
+      el(
+        'span',
+        'grow',
+        (s.conflicts.length ? '存在未解决的冲突' : s.op + ' 进行中') + ' · 分支写操作已暂停',
+      ),
+      button('处理冲突（' + s.conflicts.length + '）', () => send('conflicts')),
     )
+  const bell = button('', () => toggleNotices(!showing), 'bell', '通知')
+  bell.setAttribute('aria-label', '通知')
+  bell.setAttribute('aria-expanded', String(showing))
+  bell.append(bellIcon())
+  if (notices.length) bell.append(el('span', 'badge', String(notices.length)))
   header.append(
     button('⑂  ' + s.current + '  ▾', dropdown, 'branch'),
     button(s.busy ? '获取中…' : '↓ Fetch', () => send('fetch')),
     button('◷ ' + s.auto + ' ▾', () => send('auto')),
     button('↻', () => send('refresh'), '', '刷新'),
+    bell,
   )
 }
 function select(c: Commit) {
@@ -327,6 +458,14 @@ search.oninput = () => branches(refs, search.value)
 query.oninput = author.onchange = rows
 window.addEventListener('message', ({ data: m }) => {
   if (!m || typeof m !== 'object' || typeof m.type !== 'string') return
+  if (dialogMessage(m)) return
+  if (m.type === 'toast' && typeof m.message === 'string') return flash(m.message)
+  if (m.type === 'notices' && Array.isArray(m.notices)) {
+    notices = m.notices
+    if (showing) timeline()
+    if (s) renderHeader()
+    return
+  }
   if (m.type === 'empty') {
     if (typeof m.message !== 'string') return
     close()
@@ -349,6 +488,7 @@ window.addEventListener('message', ({ data: m }) => {
     ) {
       close()
       leaveComparison()
+      if (showing) toggleNotices(false)
       comparing = comparisonView(m.key, m.refs, leaveComparison)
       app.classList.add('comparing')
       app.append(comparing.root)
@@ -367,6 +507,7 @@ window.addEventListener('message', ({ data: m }) => {
     return
   }
   if (m.type === 'busy') {
+    flash('正在获取远端更新…')
     s.busy = true
     const fetch = popup?.querySelector('button')
     if (fetch) fetch.textContent = '获取中…'
@@ -399,7 +540,7 @@ window.addEventListener('message', ({ data: m }) => {
   if (changedRepo || !validSelection) selection = []
   if (!selection.length && s.refs.some((r) => r.full === s.branch)) selection = [s.branch]
   if (changedRepo) search.value = query.value = author.value = ''
-  if (!app.contains(header)) app.replaceChildren(header, columns)
+  if (!app.contains(header)) app.replaceChildren(header, banner, columns)
   renderHeader()
   branches(refs, search.value)
   const previous = author.value

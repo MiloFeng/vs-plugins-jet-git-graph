@@ -66,6 +66,11 @@ function changedFiles(changes: string) {
   }
   return files
 }
+export class StaleOperation extends Error {
+  constructor() {
+    super('Git 操作或仓库状态已变化，请重新打开冲突列表并重新确认')
+  }
+}
 type PickPlan = { head: string; commit: string; empty: boolean }
 export class Repo {
   private busy = false
@@ -228,7 +233,14 @@ export class Repo {
         ),
       ),
     ].slice(0, 6)
-    return { ...state, head: head.trim(), current: branch.trim() || 'HEAD', refs, recent }
+    return {
+      ...state,
+      head: head.trim(),
+      current: branch.trim() || 'HEAD',
+      refs,
+      recent,
+      remotes: remoteList.split('\n').filter(Boolean),
+    }
   }
   async log(s: Overview, branch: string, count: number, signal?: AbortSignal): Promise<Commit[]> {
     const target = s.refs.find((r) => r.full === branch)
@@ -253,7 +265,7 @@ export class Repo {
     if (file) safePath(this.root, file)
     return this.history([hash(exclude) + '..' + hash(include)], count, signal, file, skip)
   }
-  private async history(revs: string[], count: number, signal?: AbortSignal, file = '', skip = 0) {
+  async history(revs: string[], count: number, signal?: AbortSignal, file = '', skip = 0) {
     const fields = splitZ(
       await this.git(
         [
@@ -343,8 +355,8 @@ export class Repo {
     if (bytes.length > 2_000_000) throw Error('文件过大，单侧 Diff 上限为 2 MB')
     return decode(bytes)
   }
-  async tree(id: string) {
-    return splitZ(await this.git(['ls-tree', '-r', '--name-only', '-z', hash(id), '--']))
+  async tree(id: string, signal?: AbortSignal) {
+    return splitZ(await this.git(['ls-tree', '-r', '--name-only', '-z', hash(id), '--'], signal))
   }
   async patch(id: string, parent?: string) {
     return this.raw([
@@ -422,10 +434,10 @@ export class Repo {
   }
   // Git takes -c's argument and reset's revision before the path separator.
   // Only validated names and full object IDs from the current snapshot reach those slots.
-  async name(value: string) {
+  async name(value: string, signal?: AbortSignal) {
     if (!value || value.startsWith('-') || value.startsWith('@{') || value === 'HEAD' || value.includes('\0'))
       throw Error('分支名无效')
-    const checked = await this.git(['check-ref-format', '--branch', value])
+    const checked = await this.git(['check-ref-format', '--branch', value], signal)
     if (checked.trimEnd() !== value) throw Error('分支名无效')
     return value
   }
@@ -441,10 +453,21 @@ export class Repo {
       ref.full,
     ])
   }
-  async change(s: Overview, op: Operation, target: Ref | string, value = '') {
+  async tagName(value: string) {
+    if (!value || value.startsWith('-') || value.includes('\0')) throw Error('标记名无效')
+    await this.git(['check-ref-format', 'refs/tags/' + value])
+  }
+  async change(s: Overview, op: Operation, target: Ref | string, value = '', valid = () => true) {
     return this.exclusive(async () => {
       const now = await this.overview()
-      if (now.op || now.locked || now.conflicts.length || now.head !== s.head || now.current !== s.current)
+      if (
+        !valid() ||
+        now.op ||
+        now.locked ||
+        now.conflicts.length ||
+        now.head !== s.head ||
+        now.current !== s.current
+      )
         throw Error('仓库状态已变化或有未完成操作，请刷新')
       const ref =
         typeof target === 'string'
@@ -457,8 +480,7 @@ export class Repo {
       if (ref) await this.name(ref.name)
       switch (op) {
         case 'tag':
-          if (!value || value.startsWith('-') || value.includes('\0')) throw Error('标记名无效')
-          await this.git(['check-ref-format', 'refs/tags/' + value])
+          await this.tagName(value)
           return this.git(['tag', '--', value, id])
         case 'detach':
           return this.git(['switch', '--detach', '--', id])
@@ -563,10 +585,64 @@ export class Repo {
     ])
     return { head, commit: hash(commit), empty: staged.length === 0 }
   }
-  async finish(op: string, abort: boolean, expected?: PickPlan) {
+  // HEAD alone cannot distinguish consecutive merges into the same branch.
+  // Include the marker's identity even when the same operation is restarted.
+  async finishSnapshot() {
+    const [state, dir, head, current] = await Promise.all([
+      this.state(),
+      this.dir(),
+      this.git(['rev-parse', '-q', '--verify', 'HEAD'], undefined, [1]),
+      this.git(['symbolic-ref', '-q', 'HEAD'], undefined, [1]),
+    ])
+    const markers =
+      state.op === 'rebase'
+        ? [
+            'REBASE_HEAD',
+            'rebase-merge',
+            'rebase-merge/msgnum',
+            'rebase-merge/stopped-sha',
+            'rebase-apply',
+            'rebase-apply/next',
+            'rebase-apply/original-commit',
+          ]
+        : state.op === 'merge'
+          ? ['MERGE_HEAD']
+          : state.op === 'cherry-pick'
+            ? ['CHERRY_PICK_HEAD', 'sequencer/todo']
+            : state.op === 'revert'
+              ? ['REVERT_HEAD', 'sequencer/todo']
+              : []
+    const identity = await Promise.all(
+      markers.map(async (name) => {
+        const file = path.join(dir, name)
+        try {
+          const stat = await fs.lstat(file, { bigint: true })
+          if (!stat.isFile() && !stat.isDirectory()) throw new StaleOperation()
+          const value = stat.isFile() && name !== 'sequencer/todo' ? await fs.readFile(file, 'utf8') : ''
+          return [name, String(stat.ino), String(stat.ctimeNs), value]
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+          return null
+        }
+      }),
+    )
+    if (state.op && (!identity.some(Boolean) || (await fs.readdir(dir)).includes('index.lock')))
+      throw new StaleOperation()
+    return { ...state, key: JSON.stringify([head, current, state, identity]) }
+  }
+
+  async finish(
+    op: string,
+    abort: boolean,
+    expected?: PickPlan,
+    guard?: { key: string; valid: () => boolean },
+  ) {
     return this.exclusive(async () => {
       const now = await this.state()
+      if (guard && (!guard.valid() || op !== now.op || (!abort && now.conflicts.length)))
+        throw new StaleOperation()
       if (!op || op !== now.op || (!abort && now.conflicts.length)) throw Error('操作状态已变化或仍有冲突')
+      let flag = abort ? '--abort' : '--continue'
       if (!abort && op === 'cherry-pick') {
         const plan = await this.cherryPickPlan()
         if (
@@ -579,11 +655,12 @@ export class Repo {
             await this.git(['diff', '--name-only', '-z', '--no-ext-diff', '--ignore-submodules=none', '--'])
           )
             throw Error('有未暂存的改动，请先检查工作区再跳过空提交')
-          await this.git(['cherry-pick', '--skip'])
-          return
+          flag = '--skip'
         }
       }
-      await this.git([now.op, abort ? '--abort' : '--continue'])
+      if (guard && ((await this.finishSnapshot()).key !== guard.key || !guard.valid()))
+        throw new StaleOperation()
+      await this.git([now.op, flag])
     })
   }
 }
