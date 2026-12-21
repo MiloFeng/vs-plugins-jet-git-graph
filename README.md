@@ -1,8 +1,8 @@
 # JetGit Graph
 
-**Visual Git branch graph, targeted branch operations, editable 3-way conflict merge editor, and configurable AutoFetch — integrated into the VS Code bottom panel.**
+**Explore Git history, compare branches, preview pushes and resolve conflicts in VS Code’s bottom Git panel.**
 
-**在 VS Code 底部面板查看多泳道 Git 分支图，支持双入口定向分支操作、可编辑三栏冲突合并器与可配置自动 Fetch。**
+**在 VS Code 底部 Git 面板浏览提交历史、比较分支、预览推送并解决冲突。**
 
 [English](#english) · [简体中文](#简体中文) · [安装扩展 / Install from Marketplace](https://marketplace.visualstudio.com/items?itemName=MiloFeng.jetgit-graph)
 
@@ -18,12 +18,32 @@ Switching branches, inspecting commit history, and resolving merge conflicts sho
 
 > **UI Language Note**: Panel labels, context menus, and command titles inside the extension UI are currently in Simplified Chinese (`Git`, `打开分支图`, `分支操作`, `处理冲突`).
 
+### New in 2.0.0
+
+#### Review a push before sending it
+
+1. Run **Fetch** to refresh remote-tracking branches. In the branch tree or picker, open a local branch’s menu and choose **推送…**. You can push without checking out that branch.
+2. Choose the remote and click the underlined target to edit it. Select a commit to see its files or the branch row to see all changes. Click a file for a read-only Diff. The list shows up to 250 commits. The push includes the complete history needed for the target, without tags.
+3. Check the destination and click **推送**. For a new remote branch, JetGit tries to set an upstream only when none is configured and the tracking ref matches. A warning about upstream setup can follow a successful push.
+
+![Branch push preview with destination, outgoing commits and file changes](assets/06-push-preview.png)
+
+**Rewriting remote history can discard other people’s commits.** If the local branch is behind, the regular push button is disabled. The arrow menu offers **强制推送** with a separate confirmation. Git checks the target against the remote-tracking revision from the preview using an explicit `--force-with-lease`. A mismatch stops the update. Fetch and review the new history before deciding whether to try again. The commit menu’s **推送此前所有提交…** remains fast-forward only.
+
+#### Check the outcome
+
+Click the bell to switch the right pane between commit details and a session timeline of successes, warnings and failures across repositories. Choose **全部清除** to clear it. Background AutoFetch stays silent.
+
+![Session timeline of push, fetch and conflict results](assets/07-notifications.png)
+
+Branch names, tags, commit messages, worktree paths and AutoFetch intervals now use in-panel dialogs. Press **Enter** to submit valid input. Holding the key or composing text with an input method does not submit. If the active conflict operation changes, reopen the confirmation before continuing or aborting.
+
 ### Key Features
 
 - **Three-Column Git Branch Graph & Native Diff** — Browse `全部 / HEAD` and clean `本地 / 远程` branch groups on the left, explore the multi-lane commit graph with author filtering and text/hash search in the center, and inspect changed files as a directory tree on the right. Click any file to open VS Code's native read-only Diff view (up to 2 MB per side). Multi-repo workspaces can switch active repositories via the top-left selector.
 - **Unified Searchable Branch Picker & Targeted Actions** — Open the shared searchable branch picker from either the status bar or the panel's top-right branch button, with built-in **Fetch** and per-remote grouping (including remote names containing slashes). Hover or select any branch to run **Checkout**, **Checkout & Rebase**, **Pull (Merge / Rebase)**, **Merge into Current**, **Rebase Current onto Target**, **New Branch**, **New Worktree**, **Compare with Current / Working Tree**, or **Delete Local Branch** — with branch write operations safely disabled during conflicts or active Git operations.
 - **Dual-Branch Stacked Comparison & Working Tree Diff** — Select one branch in the left tree and `Cmd`-click (macOS) or `Ctrl`-click (Windows/Linux) another, then right-click either selected branch to **Compare Branches (比较分支)** in two stacked panes or **Show File Diff (显示文件差异)**. Each pane loads 250 commits at a time with independent text/hash, author, date, and repository-relative path filters (supporting both `/` and `\`), full changed-file trees, commit details, and error-preserving reload.
-- **Branch push preview** — Right-click a local branch in the tree or picker. Edit its destination, review outgoing commits and files, and open a read-only Diff. New remote branches automatically set upstream when none exists. The arrow offers a separately confirmed force push with an explicit lease against the previewed remote tip. Pushes never include tags. Fetch first if tracking refs are stale.
+- **Branch push preview** — Select a destination, inspect commits and files, then push the exact revision you reviewed. Existing upstream settings are preserved.
 - **Session notifications** — The bell replaces commit details with operation results across repositories. Clear the timeline manually or reload the extension host. Silent AutoFetch is excluded.
 - **Grouped Commit Context Menu & Safe Push** — Right-click any commit for **Copy Hash**, **Copy Agent Context**, **Create Patch**, **Cherry-Pick**, **Checkout Revision**, **Browse Repository at Revision**, **Compare with Local**, **Reset (Soft / Mixed / Hard)**, **Revert**, **Undo**, **Reword**, **Fixup**, **Squash**, **Drop**, **Interactive Rebase**, **Push Up to Commit** (fast-forward only, supports merge history, never force-pushes), **New Branch**, **New Tag**, and **Parent / Child Navigation** — with modal confirmation on high-risk actions.
 - **Editable 3-Way Conflict Merge Editor** — When Merge, Rebase, Cherry-Pick, or Revert conflicts occur, open the conflict queue from the status bar warning, panel button, or **JetGit: 处理冲突**. Compare stage 2 (left / Ours) vs. stage 3 (right / Theirs) around an editable center result pane with syntax highlighting, ordered dual-side accept (`»` / `«`), ignore (`×`), confirm (`✓`), non-conflicting auto-apply, undo/redo, line-ending preservation (LF/CRLF), modify/delete conflict protection, empty cherry-pick skip recovery, and pre-write overwrite checks.
@@ -157,12 +177,32 @@ Use Node.js 22 or later, npm and Git. Run `npm ci`, then `npm test` to type-chec
 
 切分支、看提交图、解决合并冲突时，不必在终端与多个侧边栏间反复切换。**JetGit Graph** 将三栏彩色提交图、双入口定向分支操作、基于 CodeMirror 6 的可编辑三栏冲突合并器以及可配置自动 Fetch 整合进 VS Code 底部 **Git** 面板与状态栏，界面自动跟随当前深浅色主题。
 
+### 2.0.0 新功能
+
+#### 推送前先检查提交和文件
+
+1. 点击 **Fetch** 更新远端跟踪分支。在分支树或分支选择器中打开本地分支菜单，选择「推送…」。无需先切换到该分支。
+2. 选择远端，点击带下划线的目标分支名即可修改。选中一条提交查看对应文件，点击分支行返回全部变更，点击文件打开只读 Diff。列表最多预览 250 条提交，实际推送包含目标所需的完整历史，不附带标签。
+3. 核对目标后点击「推送」。新建远端分支时，只有在本地未配置上游且跟踪引用匹配的情况下，才会尝试绑定上游。若收到「未自动绑定上游」警告，远端推送已成功。
+
+![推送预览中的目标分支、待推送提交与变更文件](assets/06-push-preview.png)
+
+**改写远端历史可能丢失他人的提交。** 本地分支落后时，普通推送按钮禁用。确需回退远端时，可从下拉菜单选择「强制推送」并单独确认。Git 使用显式 `--force-with-lease` 校验预览时的远端跟踪版本，目标不符就会拒绝更新。请先 Fetch 并重新核对历史，再决定是否重试。提交右键菜单中的「推送此前所有提交…」仍然只允许快进推送。
+
+#### 查看操作结果
+
+点击铃铛，在右侧切换提交详情与本次会话的通知时间线。这里汇总各仓库的成功、警告和失败记录，点击「全部清除」可清空。后台 AutoFetch 保持静默。
+
+![会话通知时间线中的推送、Fetch 和冲突处理结果](assets/07-notifications.png)
+
+新建分支或标签、编辑提交消息、填写工作树路径和调整 AutoFetch 间隔时，均可在面板弹窗中按 **Enter** 提交有效输入。输入法组词和长按回车不会误提交。若冲突处理期间 Git 操作已切换，请重新打开确认框，再决定继续或中止。
+
 ### 核心功能
 
 - **三栏分支图与原生 Diff**：左侧采用精简的「全部 / HEAD」与「本地 / 远程」分组浏览分支；中间展示多泳道彩色提交图，支持按作者、关键词或哈希过滤已加载提交；右侧以目录树展示变更文件与提交详情，单击即可打开 VS Code 原生只读 Diff（单侧上限 2 MB）。多仓库工作区可在左上角下拉框切换目标仓库。
 - **双入口统一分支菜单与定向操作**：状态栏与面板右上角共用支持搜索、内置 **Fetch** 与按远端分组（兼容含斜杠的远端名称）的分支选择器；选中目标分支即可执行签出、签出并变基、使用合并/变基拉入、合并到当前分支、变基到目标分支、新建分支、新建工作树、比较当前分支/工作树或删除本地分支。冲突或进行中 Git 操作期间自动禁用分支写操作。
 - **上下双栏分支比较与工作树差异**：在左侧分支树选中一个分支后，按住 `⌘`（Windows/Linux 按 `Ctrl`）选中第二个分支，右键任一已选分支即可进入「比较分支」上下双栏视图或「显示文件差异」。上下两栏各按 250 条分页加载，各自支持文本/哈希、用户、日期与仓库相对路径筛选（兼容 `/` 与反斜杠 `\`），支持独立查看提交文件树与详情，读取失败后保留错误与重试入口。
-- **分支推送预览**：在分支树或选择器中右键任一本地分支，点击「推送…」即可编辑目标、查看待推送提交和文件、打开只读 Diff。新建远端分支且本地无上游时自动绑定。下拉箭头中的强制推送需要单独确认，以预览时的远端跟踪提交为准，若远端已变化则拒绝覆盖。推送不含标记。跟踪引用过旧时请先 Fetch。
+- **分支推送预览**：选择远端和目标分支，按提交检查文件差异。推送锁定预览时的提交，保留已有上游配置。
 - **会话通知**：点击铃铛切换提交详情与跨仓库操作结果。记录保留在扩展进程内存中，可手动清空，重载扩展后清空。静默 AutoFetch 不写入通知。
 - **分组提交右键菜单与安全推送**：提交右键按功能分组提供复制修订号、复制智能体上下文、创建补丁、优选（Cherry-Pick）、签出修订、在修订版中显示仓库、与本地比较、重置（Soft / Mixed / Hard）、还原、撤消、编辑提交消息、Fixup、压缩、删除提交、交互式变基、推送此前所有提交（支持含合并提交的快进推送，绝不强推）、新建分支/标记以及父子提交导航；高风险操作均配有二次确认。
 - **可编辑的三栏冲突合并器**：发生 Merge、Rebase、Cherry-Pick 或 Revert 冲突时，可从状态栏警告、面板按钮或命令 **JetGit: 处理冲突** 进入。左侧为索引阶段 2（变基时为基线），右侧为阶段 3（变基时为重放提交），中栏支持直接编辑与语法着色；支持按点击顺序采纳双侧（`»` / `«`）、忽略（`×`）、确认手动块（`✓`）、应用非冲突变更、全部接受左/右侧与撤销重做；完整保护 LF/CRLF 换行规则、修改/删除冲突、空优选跳过恢复与写入前防覆盖校验。
