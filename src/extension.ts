@@ -5,7 +5,7 @@ import { pushDialog } from './push'
 import { Notice, Prompt } from './model'
 import { basename, isAbsolute } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { Repo, conflict, hasDirtyFile } from './git'
+import { Repo, StaleOperation, conflict, hasDirtyFile } from './git'
 import {
   branchOps,
   commitOps,
@@ -72,13 +72,17 @@ class Workspace {
     readonly changed: () => void,
     readonly root: v.Uri,
     readonly ui: Prompts,
-    readonly valid: (s: LogData) => boolean,
+    readonly currentLog: () => LogData | undefined,
+    readonly failure: (e: unknown) => void,
     readonly notify: (title: string, detail: string, kind?: Notice['kind']) => void,
     gitPath?: string,
   ) {
     this.repo = new Repo(source.rootUri.fsPath, gitPath)
     this.subs.push(source.state.onDidChange(() => this.schedule()))
     void this.watch().catch(() => {})
+  }
+  valid(s: LogData) {
+    return !this.disposed && this.currentLog()?.token === s.token
   }
   get disposed() {
     return this.controller.signal.aborted
@@ -116,7 +120,7 @@ class Workspace {
     const key = s.op + '|' + s.conflicts.join('\0')
     if (this.previous !== key && s.conflicts.length && !this.prompt && !this.editors.size) {
       this.notify('存在未解决的冲突', (s.op || '冲突') + ' · ' + s.conflicts.length + ' 个文件', 'warning')
-      if (!this.ui.busy) void this.list().catch(showError)
+      if (!this.ui.busy) void this.list().catch(this.failure)
     }
     this.previous = key
   }
@@ -228,11 +232,12 @@ class Workspace {
       await fn()
       this.notify(title + (abort ? '' : '成功'), detail, abort ? 'warning' : 'success')
     } catch (e) {
+      if (e instanceof StaleOperation || abort) throw e
       const now = await this.repo.state()
       if (!now.conflicts.length) throw e
       this.notify(title + '遇到冲突', diagnostic(e), 'warning')
       this.previous = now.op + '|' + now.conflicts.join('\0')
-      if (!this.prompt && !this.ui.busy) void this.list().catch(showError)
+      if (!this.prompt && !this.ui.busy) void this.list().catch(this.failure)
     } finally {
       this.schedule()
     }
@@ -242,7 +247,7 @@ class Workspace {
     this.prompt = true
     try {
       while (!this.disposed) {
-        const { op, conflicts } = await this.repo.state()
+        const { op, conflicts, key: operationKey } = await this.repo.finishSnapshot()
         if (!op && !conflicts.length) {
           this.notify('当前没有冲突', this.repo.root)
           return
@@ -273,10 +278,17 @@ class Workspace {
         )
         if (!pick) return
         if (pick.action !== 'file') {
+          const log = this.currentLog()
+          if (!log || log.op !== op) throw new StaleOperation()
           const abort = pick.action === 'abort'
           if (!(await this.confirm(this.repo.root + ' · ' + pick.label + '？'))) continue
           if (abort && !(await this.confirm('将丢弃本次冲突处理结果，确定中止？', '中止操作'))) continue
-          await this.run(() => this.repo.finish(op, abort, plan), pick.label, op, abort)
+          await this.run(
+            () => this.repo.finish(op, abort, plan, { key: operationKey, valid: () => this.valid(log) }),
+            pick.label,
+            op,
+            abort,
+          )
           if (abort) for (const panel of this.editors.values()) panel.dispose()
           return
         }
@@ -853,7 +865,7 @@ export async function activate(context: v.ExtensionContext) {
         if (ref && m.op === 'working') return compareFiles(w, ref.oid, undefined, ref.name + ' → 工作树')
         if (ref && m.op === 'pushBranch') {
           try {
-            const detail = await pushDialog(
+            const result = await pushDialog(
               ui,
               w.repo,
               s,
@@ -861,8 +873,9 @@ export async function activate(context: v.ExtensionContext) {
               () => w.valid(s),
               (file, left, right) => showDiff(w, file, left, right, '推送预览'),
             )
-            if (detail) {
-              notify('推送成功', detail)
+            if (result) {
+              notify('推送成功', result.detail)
+              if (result.warning) notify('未自动绑定上游', result.detail + '。' + result.warning, 'warning')
               await refresh()
             }
           } catch (e) {
@@ -946,7 +959,8 @@ export async function activate(context: v.ExtensionContext) {
       },
       context.extensionUri,
       ui,
-      (s) => selected === w && state?.token === s.token && !w.disposed,
+      () => (selected === w ? state : undefined),
+      failure,
       notify,
       api.git?.path,
     )

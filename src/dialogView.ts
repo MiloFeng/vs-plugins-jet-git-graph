@@ -38,11 +38,13 @@ function pushView(
   footer.append(split, force)
   let seq = 0,
     ready = false,
+    behind = false,
     editing = false,
     pending = false,
     previous = p.target
   const enable = () => {
-    primary.disabled = split.disabled = force.disabled = !ready || editing || pending
+    primary.disabled = !ready || editing || pending
+    split.disabled = force.disabled = (!ready && !behind) || editing || pending
     force.hidden = true
   }
   const request = (action: string, data: object) => {
@@ -53,7 +55,7 @@ function pushView(
     send(action, { seq: ++seq, ...data })
   }
   const preview = (name: string) => {
-    ready = false
+    ready = behind = false
     badge.textContent = ''
     commits.replaceChildren()
     mapping.classList.add('selected')
@@ -127,7 +129,7 @@ function pushView(
           editor.focus()
         }
         if (!right.querySelector('.files')) {
-          ready = false
+          ready = behind = false
           right.replaceChildren(button('重新预览', () => preview(editing ? editor.value : previous)))
         }
         enable()
@@ -138,11 +140,17 @@ function pushView(
         if (editing) restore(editor.value)
         badge.textContent = m.fresh ? '[新建]' : ''
         ready = m.fresh || m.commits.length > 0
+        behind = !ready && m.behind === true
         m.commits.forEach((c: Commit) => {
           const row = button(c.title, () => select(c.id, row), '', c.id.slice(0, 9) + ' · ' + c.title)
           commits.append(row)
         })
-        if (!m.commits.length) commits.append(el('p', 'muted', '所有提交均已推送到目标分支'))
+        if (behind)
+          commits.append(el('p', 'warn', '本地分支落后于目标分支。可从下拉菜单选择强制推送，回退远端历史。'))
+        else if (!m.commits.length)
+          commits.append(
+            el('p', 'muted', m.fresh ? '没有新增提交，可创建远端分支' : '所有提交均已推送到目标分支'),
+          )
         if (m.more) commits.append(el('p', 'warn', '仅预览前 250 条，推送将包含完整提交'))
       }
       enable()
@@ -282,6 +290,11 @@ export function dialogMessage(m: any) {
       error.textContent = ''
     }
     field.oninput = update
+    field.onkeydown = (e) => {
+      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.repeat) return
+      e.preventDefault()
+      primary.click()
+    }
     update()
   }
   active = {

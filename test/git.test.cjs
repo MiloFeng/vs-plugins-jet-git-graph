@@ -91,7 +91,8 @@ for (const op of ['merge', 'rebase', 'pick']) {
     await assert.rejects(c.apply('bad', () => true))
     await c.apply('merged\n2\n3\nextra\n', () => false)
     assert.deepEqual((await r.state()).conflicts, [])
-    await r.finish(op === 'pick' ? 'cherry-pick' : op, false)
+    const { key } = await r.finishSnapshot()
+    await r.finish(op === 'pick' ? 'cherry-pick' : op, false, undefined, { key, valid: () => true })
     assert.equal((await r.state()).op, '')
     assert.match(await g('show', 'HEAD:a.js'), /^merged/)
   })
@@ -152,7 +153,8 @@ test('外部编辑拦截与中止', async (t) => {
     c.apply('lost', () => false),
     /外部修改/,
   )
-  await r.finish('merge', true)
+  const { key } = await r.finishSnapshot()
+  await r.finish('merge', true, undefined, { key, valid: () => true })
   assert.equal((await r.state()).op, '')
 })
 test('DAG 分叉汇合与同侧插入', () => {
@@ -730,10 +732,9 @@ test('分支推送预览、默认上游、空历史新建与危险参数边界',
     '--no-force',
     '--no-follow-tags',
     '--recurse-submodules=no',
-    '-u',
     '--',
     'team/origin',
-    'refs/heads/topic:refs/heads/new/path',
+    tip + ':refs/heads/new/path',
   ])
   const shared = state.refs.find((x) => x.name === 'other')
   const empty = await previewPush(r, state, shared, 'team/origin', 'new')
@@ -823,7 +824,11 @@ test('强推二次确认绑定新票据，取消、过期响应及重复提交�
     await Promise.all([ui.receive(msg), ui.receive(msg)])
     await done
     assert.equal(calls.length, action === 'submit' ? 1 : 0)
-    if (calls.length) assert.ok(calls[0].includes('--force-with-lease=refs/heads/new:'))
+    if (calls.length) {
+      assert.ok(calls[0].includes('--force-with-lease=refs/heads/new:'))
+      assert.equal(calls[0].at(-1), ref.oid + ':refs/heads/new')
+      assert.ok(!calls[0].includes('-u'))
+    }
   }
 })
 
@@ -873,4 +878,128 @@ test('临时本地裸仓库只接收指定分支，不跟随标记，新分支�
     (await g('--git-dir=' + bare, 'for-each-ref', '--format=%(refname)')).trim(),
     'refs/heads/review/topic',
   )
+})
+
+test('推送最后校验后本地分支移动，仅发送预览 OID 并跳过上游绑定', async (t) => {
+  const { r, root, g, id, commit } = await fixture(t)
+  const bare = path.join(root, 'target.git')
+  await g('init', '--bare', bare)
+  await g('remote', 'add', 'origin', bare)
+  await g('branch', 'topic')
+  const moved = await commit('not reviewed')
+  const s = await r.overview()
+  const plan = await previewPush(
+    r,
+    s,
+    s.refs.find((x) => x.name === 'topic'),
+    'origin',
+    'new',
+  )
+  const git = r.git.bind(r)
+  r.git = async (args, ...rest) => {
+    if (args[0] === 'push') await git(['update-ref', 'refs/heads/topic', moved])
+    return git(args, ...rest)
+  }
+  const warning = await executePush(r, s, plan, false, () => true)
+  assert.equal((await g('--git-dir=' + bare, 'rev-parse', 'refs/heads/new')).trim(), id)
+  assert.match(warning, /未自动绑定/)
+  await assert.rejects(g('config', '--get', 'branch.topic.remote'))
+})
+
+test('受限 Fetch 仍能识别上游、保留既有配置并检测预览期间的配置变化', async (t) => {
+  const { r, g, root } = await fixture(t)
+  const bare = path.join(root, 'target.git')
+  await g('init', '--bare', bare)
+  await g('remote', 'add', '-t', 'main', 'team/origin', bare)
+  await g('remote', 'add', 'origin', bare)
+  await g('config', 'branch.main.remote', 'team/origin')
+  await g('config', 'branch.main.merge', 'refs/heads/other')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'main')
+  const defaults = await pushDefaults(r, s, ref)
+  assert.equal(defaults.remote, 'team/origin')
+  assert.equal(defaults.target, 'other')
+  const plan = await previewPush(r, s, ref, 'team/origin', 'new-target')
+  await executePush(r, s, plan, false, () => true)
+  assert.equal((await g('config', 'branch.main.merge')).trim(), 'refs/heads/other')
+  await g('config', 'branch.main.merge', 'refs/heads/changed')
+  await assert.rejects(
+    executePush(r, s, plan, false, () => true),
+    /上游/,
+  )
+})
+
+test('回退时无领先提交，普通推送禁用，仅允许固定远端 OID 的强推，完全同步时均禁用', async (t) => {
+  const { r, state, g, calls, id, tip } = await pushFixture(t)
+  const local = state.refs.find((x) => x.name === 'other')
+  const same = await previewPush(r, state, local, 'team/origin', 'main')
+  await assert.rejects(
+    executePush(r, state, same, true, () => true),
+    /没有待推送/,
+  )
+  await g('update-ref', 'refs/remotes/team/origin/main', tip)
+  const s = await r.overview()
+  const plan = await previewPush(r, s, local, 'team/origin', 'main')
+  assert.equal(plan.commits.length, 0)
+  assert.equal(plan.behind, true)
+  assert.equal(same.behind, false)
+  await assert.rejects(
+    executePush(r, s, plan, false, () => true),
+    /没有待推送/,
+  )
+  await executePush(r, s, plan, true, () => true)
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].includes('--force-with-lease=refs/heads/main:' + tip))
+  assert.equal(calls[0].at(-1), id + ':refs/heads/main')
+})
+
+test('过期的中止和继续确认不能操作另一场合并，即使当前分支和 HEAD 不变', async (t) => {
+  const { r, g, write, commit, id, root } = await fixture(t)
+  await g('switch', '-c', 'first')
+  await commit('first')
+  await g('switch', '-c', 'second', id)
+  const second = await commit('second')
+  await g('switch', 'main')
+  await commit('mine')
+  await assert.rejects(g('merge', 'first'))
+  const first = await r.finishSnapshot()
+  await g('merge', '--abort')
+  await assert.rejects(g('merge', 'second'))
+  await write('keep this resolution')
+  const current = await r.finishSnapshot()
+  await assert.rejects(
+    r.finish('merge', true, undefined, { key: current.key, valid: () => false }),
+    /重新确认/,
+  )
+  await assert.rejects(r.finish('merge', true, undefined, { key: first.key, valid: () => true }), /重新确认/)
+  assert.equal((await g('rev-parse', 'MERGE_HEAD')).trim(), second)
+  assert.equal(await fs.readFile(path.join(root, 'a.js'), 'utf8'), 'keep this resolution')
+  await g('add', 'a.js')
+  await assert.rejects(r.finish('merge', false, undefined, { key: first.key, valid: () => true }), /重新确认/)
+  assert.equal((await g('rev-parse', 'MERGE_HEAD')).trim(), second)
+  const active = await r.finishSnapshot()
+  await r.finish('merge', false, undefined, { key: active.key, valid: () => true })
+  assert.equal(await g('show', 'HEAD:a.js'), 'keep this resolution')
+})
+
+test('推送期间新增上游配置，成功回执不覆盖已有配置', async (t) => {
+  const { r, g, root } = await fixture(t)
+  const bare = path.join(root, 'target.git')
+  await g('init', '--bare', bare)
+  await g('remote', 'add', 'origin', bare)
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'main')
+  const plan = await previewPush(r, s, ref, 'origin', 'new')
+  const git = r.git.bind(r)
+  r.git = async (args, ...rest) => {
+    const result = await git(args, ...rest)
+    if (args[0] === 'push') {
+      await git(['config', 'branch.main.remote', 'origin'])
+      await git(['config', 'branch.main.merge', 'refs/heads/manual'])
+    }
+    return result
+  }
+  assert.match(await executePush(r, s, plan, false, () => true), /未自动绑定/)
+  assert.equal((await g('config', 'branch.main.merge')).trim(), 'refs/heads/manual')
+  assert.equal((await g('--git-dir=' + bare, 'rev-parse', 'refs/heads/new')).trim(), ref.oid)
 })

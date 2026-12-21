@@ -4,21 +4,18 @@ import { hash, Repo } from './git'
 import type { Overview, Ref, FileChange } from './model'
 
 async function tracking(repo: Repo, ref: Ref, signal?: AbortSignal) {
-  const row = (
-    await repo.git(
-      [
-        'for-each-ref',
-        '--format=%(refname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)',
-        ref.full,
-      ],
-      signal,
-    )
-  )
-    .split('\n')
-    .find((line) => line.startsWith(ref.full + '\0'))
-  if (!row) throw Error('本地分支已变化，请刷新')
-  const [, upstream, remote, branch] = row.split('\0')
-  return { upstream, remote, branch: branch.replace(/^refs\/heads\//, '') }
+  // %(upstream) can be empty when the fetch refspec excludes a configured branch.
+  // Preserve even empty, partial and multi-valued entries in the comparison.
+  const read = (key: string) =>
+    repo.git(['config', '--null', '--get-all', 'branch.' + ref.name + '.' + key], signal, [1])
+  const [remotes, merges] = await Promise.all([read('remote'), read('merge')])
+  const remote = remotes.split('\0').at(-2) ?? ''
+  const merge = merges.split('\0')[0]
+  return {
+    upstream: remotes || merges ? JSON.stringify([remotes, merges]) : '',
+    remote,
+    branch: merge.startsWith('refs/heads/') ? merge.slice('refs/heads/'.length) : '',
+  }
 }
 
 export async function pushDefaults(repo: Repo, s: Overview, ref: Ref) {
@@ -82,6 +79,7 @@ export async function previewPush(
     upstream: up.upstream,
     base,
     files,
+    behind: !!expected && expected !== tip && !commits.length,
     commits: commits.slice(0, 250),
     more: commits.length > 250,
   }
@@ -113,7 +111,8 @@ export function executePush(
     if ((await destination(repo, remote)) !== url || (await tracking(repo, ref)).upstream !== upstream)
       throw Error('远端或上游已变化，请刷新推送预览')
     const branch = 'refs/heads/' + (await repo.name(target))
-    if (expected && !preview.commits.length) throw Error('没有待推送的提交')
+    if (expected && (expected === ref.oid || (!force && !preview.commits.length)))
+      throw Error('没有待推送的提交')
     const bind = !expected && !upstream
     if ((await repo.git(['rev-parse', '--verify', ref.full])).trim() !== ref.oid || !valid())
       throw Error('本地分支或预览已变化，请刷新推送预览')
@@ -123,11 +122,34 @@ export function executePush(
       force ? '--force-with-lease=' + branch + ':' + expected : '--no-force',
       '--no-follow-tags',
       '--recurse-submodules=no',
-      ...(bind ? ['-u'] : []),
       '--',
       remote,
-      (bind ? ref.full : hash(ref.oid)) + ':' + branch,
+      hash(ref.oid) + ':' + branch,
     ])
+    // -u requires a mutable source ref. Push the exact preview first, then
+    // attach only if the local branch, destination and config still match.
+    if (bind) {
+      const skipped = '未自动绑定上游，请检查本地分支、远端跟踪引用及上游设置。'
+      try {
+        const tracked = 'refs/remotes/' + remote + '/' + target
+        const [localTip, remoteTip, currentUrl] = await Promise.all([
+          repo.git(['rev-parse', '--verify', ref.full]),
+          repo.git(['rev-parse', '--verify', tracked]),
+          destination(repo, remote),
+        ])
+        if (
+          localTip.trim() !== ref.oid ||
+          remoteTip.trim() !== ref.oid ||
+          currentUrl !== url ||
+          (await tracking(repo, ref)).upstream
+        )
+          return skipped
+        await repo.git(['branch', '--set-upstream-to=' + tracked, '--', ref.name])
+      } catch {
+        // A local configuration failure does not undo a successful remote write.
+        return skipped
+      }
+    }
   })
 }
 
@@ -144,7 +166,7 @@ export async function pushDialog(
   let preview: PushPreview | undefined
   let selection: { files: FileChange[]; left: string; right: string } | undefined
   let seq = 0
-  let running: Promise<void> | undefined
+  let running: ReturnType<typeof executePush> | undefined
   const check = () => {
     if (!valid()) throw Error('仓库已刷新，请重新打开推送预览')
   }
@@ -174,7 +196,13 @@ export async function pushDialog(
           if (signal.aborted) return
           preview = plan
           selection = { files: plan.files, left: plan.base, right: ref.oid }
-          send({ commits: plan.commits, files: plan.files, more: plan.more, fresh: !plan.expected })
+          send({
+            commits: plan.commits,
+            files: plan.files,
+            more: plan.more,
+            fresh: !plan.expected,
+            behind: plan.behind,
+          })
         } else if (preview) {
           const c = preview.commits.find((x) => x.id === m.id)
           if (!c && m.id !== '') return
@@ -205,7 +233,9 @@ export async function pushDialog(
           to: to + ' · ' + (plan.expected.slice(0, 9) || '新建'),
           danger: true,
           label: '强制推送',
-          info: '可能永久覆盖其他人的提交。仅在远端仍与预览一致时执行，远端已变化将拒绝推送。',
+          info:
+            (plan.behind ? '将回退远端分支，移除本地版本之后的提交。' : '可能永久覆盖其他人的提交。') +
+            '仅在远端仍与预览一致时执行，远端已变化将拒绝推送。',
         },
         async (m) => {
           if (!running && m.action === 'submit' && m.value === 'ok') return run(plan, true)
@@ -213,8 +243,8 @@ export async function pushDialog(
       )
     }
     if (!running) return
-    await running
-    return '已将 ' + ref.name + ' 推送到 ' + to
+    const warning = await running
+    return { detail: '已将 ' + ref.name + ' 推送到 ' + to, warning }
   } finally {
     request?.abort()
   }

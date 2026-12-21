@@ -568,9 +568,42 @@ async function run() {
     assert.equal((await outputOf()).action, 'force')
     assert.ok(await dialog.locator('.split').isDisabled())
     await dismiss()
+    for (const [input, value] of [
+      ['create', 'feat/enter-test'],
+      ['tag', 'tag-1'],
+      ['reword', '新标题'],
+      ['worktree', '/tmp/target'],
+      ['minutes', '12'],
+    ]) {
+      await prompt({ input, initial: input === 'reword' ? '原标题' : '' })
+      const field = dialog.locator('input')
+      await log.evaluate(() => (window.output = null))
+      await field.press('Enter')
+      assert.equal(await outputOf(), null)
+      await field.fill(value)
+      await field.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+      assert.equal(await outputOf(), null)
+      await field.press('Enter')
+      assert.equal((await outputOf())?.action, 'submit', input)
+      assert.equal((await outputOf()).value, value)
+      await dismiss()
+    }
+    for (const behind of [false, true]) {
+      await prompt({ push: { local: 'rollback', remote: 'origin', target: 'rollback', remotes: ['origin'] } })
+      await answer({ seq: 1, fresh: false, behind, files: [], commits: [] })
+      assert.ok(await submitPush.isDisabled())
+      assert.equal(await dialog.locator('.split').isEnabled(), behind)
+      if (behind) {
+        assert.match(await dialog.innerText(), /落后/)
+        await dialog.locator('.split').click()
+        await dialog.locator('.force').click()
+        assert.equal((await outputOf()).action, 'force')
+      }
+      await dismiss()
+    }
     assert.deepEqual(errors, [])
     console.log(
-      '浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、分支树、菜单关闭、双栏比较与路径筛选、冲突菜单、远端分组、空仓库与分离 HEAD、文本转义',
+      '浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、分支树、菜单关闭、双栏比较与路径筛选、冲突菜单、远端分组、空仓库与分离 HEAD、文本转义、回退强推与输入法 Enter 保护',
     )
   } finally {
     await browser.close()
