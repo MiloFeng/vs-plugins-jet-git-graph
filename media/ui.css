@@ -409,3 +409,83 @@ p {
   font-size: 0.92em;
   overflow-wrap: anywhere;
 }
+
+.comparing > header,
+.comparing > .columns {
+  display: none;
+}
+.comparison {
+  display: grid;
+  grid-template-rows: max-content repeat(2, minmax(112px, 1fr));
+  flex: 1;
+  overflow: auto;
+}
+.compare-bar {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 6%, var(--bg));
+}
+.compare-bar strong,
+.compare-note {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.compare-bar button {
+  flex: none;
+}
+.compare-pane {
+  display: grid;
+  grid-template-columns: minmax(340px, 1fr) clamp(200px, 30%, 560px);
+  min-width: 540px;
+}
+.compare-pane + .compare-pane {
+  border-top: var(--line);
+}
+.compare-filters input[type="date"] {
+  flex: 0 1 140px;
+}
+.compare-filters input:last-child {
+  flex: 0 1 220px;
+}
+.compare-filters input:first-child {
+  min-width: 85px;
+}
+.compare-filters select {
+  width: 118px;
+  max-width: 24%;
+}
+.compare-note {
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--orange) 10%, var(--bg));
+  flex: none;
+}
+.compare-note span {
+  color: var(--orange);
+}
+.compare-pane .log {
+  display: flex;
+  flex-direction: column;
+}
+.compare-pane .log button {
+  flex: none;
+}
+.placeholder {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  overflow-wrap: anywhere;
+  text-align: center;
+  color: var(--dim);
+  flex: 1;
+}
+.placeholder + .placeholder {
+  border-top: var(--line);
+  flex: 0.35;
+}
+@media (max-height: 410px) {
+  .comparison .tools,
+  .compare-note {
+    min-height: 25px;
+    padding: 2px 6px;
+  }
+}

@@ -457,10 +457,23 @@ test('双向独有提交、重命名、增删、工作树只读比较及补丁',
   await g('switch', 'main')
   await g('mv', 'a.js', 'a 2.js')
   const right = await commit('right', 'right.txt')
-  const items = await r.uniqueCommits(left, right)
-  assert.deepEqual(items.find((c) => c.left)?.id, left)
-  assert.deepEqual(items.find((c) => !c.left)?.id, right)
-  assert.deepEqual(await r.uniqueCommits(left, left), [])
+  const items = await r.uniqueCommits(left, right, 251)
+  assert.deepEqual(
+    items.map((c) => c.id),
+    [left],
+  )
+  assert.deepEqual(items[0].parents, [id])
+  assert.ok(items[0].date && items[0].author)
+  assert.deepEqual(
+    (await r.uniqueCommits(right, left, 251)).map((c) => c.id),
+    [right],
+  )
+  assert.deepEqual(await r.uniqueCommits(left, left, 251), [])
+  assert.deepEqual(await r.uniqueCommits(id, left, 251), [])
+  assert.deepEqual(await r.uniqueCommits(left, id, 251, undefined, 'right.txt'), [])
+  assert.equal((await r.uniqueCommits(left, id, 251, undefined, 'left.txt'))[0].id, left)
+  await assert.rejects(r.uniqueCommits(left, id, 251, undefined, '../secret'))
+  await assert.rejects(r.uniqueCommits('HEAD', id, 251))
   assert.deepEqual(
     (await r.differences(left, right)).map((f) => [f.status, f.old, f.path]),
     [
@@ -582,3 +595,34 @@ for (const mode of ['pullMerge', 'pullRebase'])
     await r.change(newer, 'push', next, dest)
     assert.equal((await g('rev-parse', 'refs/remotes/origin/main')).trim(), next)
   })
+
+test('比较视图各自保留选中项，分页和筛选不允许访问过期文件', async (t) => {
+  const { ComparisonSide } = require('../.build/comparison')
+  const { r, commit, id } = await fixture(t)
+  const a = await commit('first', 'one')
+  const b = await commit('second', 'two')
+  const page = await r.uniqueCommits(b, id, 1, undefined, '', 1)
+  assert.equal(page[0].id, a)
+  const messages = []
+  const side = new ComparisonSide(r, { oid: b }, { oid: id }, (m) => messages.push(m))
+  await side.load('')
+  await side.select(id)
+  assert.equal(messages.length, 1)
+  await side.select(a)
+  assert.equal(side.file(a, 0).file.path, 'one')
+  assert.equal(side.file(b, 0), undefined)
+  await side.select(b)
+  assert.equal(side.file(a, 0), undefined)
+  assert.equal(side.file(b, 0).file.path, 'two')
+  await side.load('one')
+  assert.equal(side.file(b, 0), undefined)
+  assert.deepEqual(
+    messages.at(-1).commits.map((c) => c.id),
+    [a],
+  )
+  const count = messages.length
+  const read = side.select(a)
+  side.dispose()
+  await read
+  assert.equal(messages.length, count)
+})

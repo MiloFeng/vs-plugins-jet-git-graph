@@ -247,8 +247,102 @@ async function run() {
     assert.equal(await log.locator('.menu button').count(), 2)
     await log.keyboard.press('Escape')
     assert.equal(await log.locator('.menu').count(), 0)
+    const tree = log.locator('.columns > section').first()
+    assert.deepEqual(await tree.locator('summary').allTextContents(), ['本地', '远程'])
+    assert.equal(await tree.locator('[data-ref="refs/heads/main"]').count(), 1)
+    assert.equal(await tree.locator('[data-ref="HEAD"]').count(), 1)
+    await tree.locator('input').fill('ftst')
+    assert.deepEqual(await tree.locator('summary').allTextContents(), ['远程'])
+    await tree.locator('input').fill('')
+    await topic.click({ button: 'right' })
+    await log.locator('.menu').waitFor()
+    await tree.locator('.scroll').click({ position: { x: 30, y: 360 } })
+    assert.equal(await log.locator('.menu').count(), 0)
+    await log.locator('.row').click({ button: 'right' })
+    await log.evaluate(() => window.dispatchEvent(new Event('blur')))
+    assert.equal(await log.locator('.menu').count(), 0)
+    await log.locator('.branch').click()
+    await log.locator('.branches [data-ref="refs/heads/topic"]').hover()
+    await log.locator('.menu').waitFor()
+    await log.locator('.branches input').click()
+    assert.equal(await log.locator('.menu').count(), 0)
+    await log.keyboard.press('Escape')
+    const compare = (msg) =>
+      log.evaluate(
+        (msg) =>
+          window.dispatchEvent(
+            new MessageEvent('message', { data: { type: 'comparison', key: 'session', ...msg } }),
+          ),
+        msg,
+      )
+    await compare({
+      event: 'open',
+      refs: [
+        { name: 'origin/master', oid: 'a' },
+        { name: 'local', oid: 'b' },
+      ],
+    })
+    const panes = log.locator('.compare-pane')
+    const upper = panes.first(),
+      lower = panes.last()
+    assert.equal(await panes.count(), 2)
+    const commit = (id, title) => ({
+      id,
+      title,
+      author: 'Demo',
+      parents: [],
+      date: '2026-12-15T15:32:00+08:00',
+    })
+    await compare({ event: 'page', side: 0, path: '', commits: [] })
+    await compare({ event: 'page', side: 1, path: '', commits: [commit('b', unsafe)], more: true })
+    assert.match(await upper.innerText(), /local 包含来自 origin\/master 的所有提交/)
+    assert.equal(await lower.locator('img').count(), 0)
+    await lower.locator('.more').click()
+    assert.equal((await log.evaluate(() => window.output)).op, 'more')
+    await compare({ event: 'page', side: 1, path: '', commits: [commit('c', 'second')], append: true })
+    await lower.locator('input[type=date]').fill('2026-12-14')
+    assert.equal(await lower.locator('.row').count(), 0)
+    await lower.locator('input[type=date]').fill('2026-12-15')
+    assert.equal(await lower.locator('.row').count(), 2)
+    await lower.locator('select').selectOption('Demo')
+    await lower.locator('input').first().fill('second')
+    assert.equal(await lower.locator('.row').count(), 1)
+    await lower.locator('.row').click()
+    const details = (id) => ({
+      id,
+      body: 'selected ' + id,
+      files: [{ path: 'test.txt', status: 'M' }],
+      branches: [],
+    })
+    await compare({ event: 'details', side: 1, data: details('b') })
+    assert.equal(await lower.locator('.file').count(), 0)
+    await compare({ event: 'details', side: 1, data: details('c') })
+    await lower.locator('.file').click()
+    assert.deepEqual(await log.evaluate(() => window.output), {
+      type: 'comparison',
+      key: 'session',
+      op: 'diff',
+      side: 1,
+      id: 'c',
+      index: 0,
+    })
+    await compare({ event: 'page', side: 0, path: '', commits: [commit('a', 'top')] })
+    await upper.locator('.row').click()
+    await compare({ event: 'details', side: 0, data: details('a') })
+    assert.match(await upper.innerText(), /selected a/)
+    assert.match(await lower.innerText(), /selected c/)
+    await upper.getByPlaceholder('路径：所有').fill('src')
+    await upper.getByPlaceholder('路径：所有').press('Enter')
+    assert.equal((await log.evaluate(() => window.output)).path, 'src')
+    await compare({ event: 'page', side: 0, path: 'src', commits: [] })
+    assert.match(await upper.innerText(), /没有匹配/)
+    await log.getByTitle('关闭比较，返回分支图').click()
+    assert.equal(await panes.count(), 0)
+    assert.equal(await tree.isVisible(), true)
     assert.deepEqual(errors, [])
-    console.log('浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、菜单与文本转义')
+    console.log(
+      '浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、分支树、菜单关闭、双栏比较与筛选、文本转义',
+    )
   } finally {
     await browser.close()
   }

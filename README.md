@@ -35,7 +35,7 @@ Switching branches, inspecting commit history, and resolving merge conflicts sho
 
 2. **Run Targeted Branch & Commit Operations**
    - Click the branch indicator in the VS Code status bar or panel top-right (or run **JetGit: 分支操作**), select a local/remote branch, and choose Checkout, Merge, Rebase, or New Branch.
-   - In the left tree, select one branch and Cmd-click (macOS) or Ctrl-click (Windows/Linux) another. Compare unique commits or open a file diff from the first selection to the second. Working tree comparison uses saved tracked files, including staged changes.
+   - In the left tree, select one branch and Cmd-click (macOS) or Ctrl-click (Windows/Linux) another. Compare branches to see commits unique to the first selection above and the second below. Each pane loads 250 commits at a time. Filter loaded commits by text, hash, author or date. Enter a repository-relative path to reload that history. Select a commit to inspect its files and open a diff. Close with × and reopen to compare updated tips. The separate file comparison runs from the first selection to the second. Working tree comparison uses saved tracked files, including staged changes.
    - Right-click a commit to browse files, export a patch, compare with local files, copy context to the clipboard, create a tag, or navigate parents and loaded children.
    - Undo keeps the latest commit staged. Fixup and Squash create staged-content commits for a subsequent interactive rebase with autosquash. Older commit messages use Git’s sequence editor in the integrated terminal. History changes require a linear range. Push targets the configured upstream through the selected commit and never forces an update.
 
@@ -160,7 +160,7 @@ Use Node.js 22 or later, npm and Git. Run `npm ci`, then `npm test` to type-chec
 
 2. **双入口执行定向分支与提交操作**
    - 点击状态栏分支项或面板右上角分支按钮（或运行 **JetGit: 分支操作**），先搜索目标分支，再选择签出、合并、变基或新建分支。
-   - 左侧选一个分支，再按住 ⌘（Windows/Linux 用 Ctrl）点击另一个。选择「比较分支」查看各自独有的提交，或选择「显示文件差异」按先选到后选的方向查看 Diff。单分支右键可比较当前分支或工作树。工作树比较读取磁盘上已跟踪的文件，包含暂存改动，未保存的编辑和未跟踪文件不计入。
+   - 左侧选一个分支，再按住 ⌘（Windows/Linux 用 Ctrl）点击另一个。选择「比较分支」，上栏列出先选分支独有的提交，下栏列出后选分支独有的提交。两栏各按 250 条加载。文本、哈希、用户和日期筛选已加载的提交，输入仓库相对路径并按回车可重新查询该路径的历史。点击提交查看右侧详情，点击文件打开 Diff。比较固定在打开时的版本，点 × 返回分支图后可重新比较。选择「显示文件差异」可按先选到后选的方向直接查看 Diff。单分支右键可比较当前分支或工作树。工作树比较读取磁盘上已跟踪的文件，包含暂存改动，未保存的编辑和未跟踪文件不计入。
    - 提交右键可以浏览修订版文件、创建补丁、与本地比较、复制智能体上下文到剪贴板、新建标记、跳转到父提交或已加载的子提交。
    - 撤消最新提交会将改动保留在暂存区。Fixup 和压缩使用暂存内容生成待合入提交，再通过交互式变基自动整理。旧提交消息通过集成终端中的 Git 序列编辑器修改。改写历史仅支持线性范围。推送仅针对已配置的上游，截止到所选提交，不强推。
 

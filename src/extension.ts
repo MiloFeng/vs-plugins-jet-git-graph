@@ -1,4 +1,5 @@
 import * as v from 'vscode'
+import { ComparisonSide } from './comparison'
 import { basename } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { Repo, conflict, hasDirtyFile } from './git'
@@ -437,6 +438,7 @@ export async function activate(context: v.ExtensionContext) {
     }
   }
   function select(w?: Workspace) {
+    endComparison()
     selected = w
     focusId = ''
     openBranches = false
@@ -514,37 +516,28 @@ export async function activate(context: v.ExtensionContext) {
       throw error
     }
   }
-  async function compare(
-    w: Workspace,
-    left: string,
-    right: string | undefined,
-    title: string,
-    history: boolean,
-  ) {
-    if (history && right) {
-      const commits = await w.repo.uniqueCommits(left, right)
-      if (w !== selected || w.disposed) return
-      const items = [{ label: '显示文件差异', description: '比较两端的文件内容', id: '' }]
-      for (const side of [true, false]) {
-        const group = commits.filter((c) => c.left === side)
-        for (const c of group)
-          items.push({
-            label: (side ? '仅左侧  ' : '仅右侧  ') + c.title,
-            description: c.id.slice(0, 9),
-            id: c.id,
-          })
-      }
-      const choice = await v.window.showQuickPick(items, {
-        title: title + ' · ' + commits.length + ' 条独有提交',
-        matchOnDescription: true,
-      })
-      if (!choice || w !== selected || w.disposed) return
-      if (choice.id) {
-        const parents = (await w.repo.git(['show', '-s', '--format=%P', choice.id, '--'])).trim().split(' ')
-        const files = await w.repo.commitFiles(choice.id, parents[0])
-        return pickDiff(w, files, parents[0], choice.id, choice.id.slice(0, 9))
-      }
-    }
+  let comparison: { key: string; refs: Ref[]; sides: ComparisonSide[] } | undefined
+  function endComparison() {
+    comparison?.sides.forEach((side) => side.dispose())
+    comparison = undefined
+  }
+  function startComparison(w: Workspace, first: Ref, second: Ref) {
+    endComparison()
+    const key = nonce()
+    const refs = [first, second]
+    const sides = refs.map(
+      (ref, side) =>
+        new ComparisonSide(w.repo, ref, refs[1 - side], (message) => {
+          if (comparison?.key === key)
+            void view?.webview.postMessage({ type: 'comparison', key, side, ...message })
+        }),
+    )
+    comparison = { key, refs, sides }
+    void view?.webview.postMessage({ type: 'comparison', event: 'open', key, refs })
+    return Promise.all(sides.map((side) => side.load('')))
+  }
+
+  async function compareFiles(w: Workspace, left: string, right: string | undefined, title: string) {
     const files = await w.repo.differences(left, right)
     return pickDiff(w, files, left, right, title)
   }
@@ -575,7 +568,7 @@ export async function activate(context: v.ExtensionContext) {
       short = id.slice(0, 9)
     switch (op) {
       case 'working':
-        return compare(w, id, undefined, short + ' → 工作树', false)
+        return compareFiles(w, id, undefined, short + ' → 工作树')
       case 'context': {
         const d = await w.repo.details(c)
         await v.env.clipboard.writeText(
@@ -672,7 +665,34 @@ export async function activate(context: v.ExtensionContext) {
   }
   async function receive(m: any) {
     if (!m || typeof m.type !== 'string') return
-    if (m.type === 'ready') return refresh()
+    if (m.type === 'ready') {
+      endComparison()
+      return refresh()
+    }
+    if (m.type === 'comparison') {
+      const session = comparison
+      if (!selected || !session || m.key !== session.key) return
+      const [a, b] = session.refs
+      if (m.op === 'close') return endComparison()
+      if (m.op === 'files') return compareFiles(selected, a.oid, b.oid, a.name + ' → ' + b.name)
+      if (m.side !== 0 && m.side !== 1) return
+      const side = session.sides[m.side]
+      if (m.op === 'path' && typeof m.path === 'string' && m.path.length <= 4096) return side.load(m.path)
+      if (m.op === 'more') return side.load()
+      if (m.op === 'detail') return side.select(m.id)
+      if (m.op === 'diff') {
+        const target = side.file(m.id, m.index)
+        if (target)
+          return showDiff(
+            selected,
+            target.file,
+            target.commit.parents[0],
+            target.commit.id,
+            target.commit.id.slice(0, 8),
+          )
+      }
+      return
+    }
     const s = state,
       w = selected
     if (!s || !w || typeof m.token !== 'string' || m.token !== s.token) return
@@ -710,14 +730,16 @@ export async function activate(context: v.ExtensionContext) {
       case 'pair': {
         const a = s.refs.find((r) => r.full === m.left)
         const b = s.refs.find((r) => r.full === m.right)
-        if (a && b && a !== b && (m.op === 'compare' || m.op === 'files'))
-          return compare(w, a.oid, b.oid, a.name + ' → ' + b.name, m.op === 'compare')
+        if (a && b && a !== b) {
+          if (m.op === 'compare') return startComparison(w, a, b)
+          if (m.op === 'files') return compareFiles(w, a.oid, b.oid, a.name + ' → ' + b.name)
+        }
         return
       }
       case 'branch':
         if (ref && m.op === 'compare' && s.head)
-          return compare(w, ref.oid, s.head, ref.name + ' → ' + s.current, true)
-        if (ref && m.op === 'working') return compare(w, ref.oid, undefined, ref.name + ' → 工作树', false)
+          return startComparison(w, ref, { name: s.current, full: 'HEAD', oid: s.head, remote: false })
+        if (ref && m.op === 'working') return compareFiles(w, ref.oid, undefined, ref.name + ' → 工作树')
         if (ref && branchOps.includes(m.op)) return w.action(s, m.op, ref)
         return
       case 'commit':
@@ -758,6 +780,7 @@ export async function activate(context: v.ExtensionContext) {
           listener.dispose()
           visible.dispose()
           if (view === panel) {
+            endComparison()
             view = undefined
             read.abort()
             detailRead.abort()
@@ -810,6 +833,7 @@ export async function activate(context: v.ExtensionContext) {
       }
     }),
     new v.Disposable(() => {
+      endComparison()
       clearInterval(interval)
       read.abort()
       detailRead.abort()

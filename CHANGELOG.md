@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 1.2.0
+
+- **EN** — The left branch tree now shows only Local and Remote groups without counts. Compare branches in two stacked panes with independent filters, changed files and commit details. Click outside a context menu or leave the panel to dismiss it.
+- **中文** — 左侧分支树仅保留本地、远程分组，去掉分组数量。分支比较改为上下双栏，可分别筛选独有提交、查看变更文件与提交详情。点击空白处或离开面板即可收起右键菜单。
+
 ## 1.1.0
 
 - **EN** — Shared searchable branch picker with Fetch and per-remote groups. Compare two branches with Cmd/Ctrl, inspect working tree changes, and access grouped revision, history, and navigation actions.

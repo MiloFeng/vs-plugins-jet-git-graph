@@ -239,6 +239,20 @@ export class Repo {
           : []
         : ['--branches', '--remotes', ...(s.head ? ['HEAD'] : [])]
     if (!revs.length) return []
+    return this.history(revs, count, signal)
+  }
+  async uniqueCommits(
+    include: string,
+    exclude: string,
+    count: number,
+    signal?: AbortSignal,
+    file = '',
+    skip = 0,
+  ) {
+    if (file) safePath(this.root, file)
+    return this.history([hash(exclude) + '..' + hash(include)], count, signal, file, skip)
+  }
+  private async history(revs: string[], count: number, signal?: AbortSignal, file = '', skip = 0) {
     const fields = splitZ(
       await this.git(
         [
@@ -249,8 +263,10 @@ export class Repo {
           '-n',
           String(count),
           '--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%s',
+          '--skip=' + skip,
           ...revs,
           '--',
+          ...(file ? [file] : []),
         ],
         signal,
       ),
@@ -320,25 +336,6 @@ export class Repo {
       signal,
     )
     return changedFiles(changes)
-  }
-  async uniqueCommits(left: string, right: string, signal?: AbortSignal) {
-    const data = await this.git(
-      [
-        'log',
-        '--no-show-signature',
-        '--left-right',
-        '-z',
-        '--format=%m%x00%H%x00%s',
-        hash(left) + '...' + hash(right),
-        '--',
-      ],
-      signal,
-    )
-    const fields = splitZ(data)
-    const commits = []
-    for (let i = 0; i < fields.length; i += 3)
-      commits.push({ left: fields[i] === '<', id: hash(fields[i + 1]), title: fields[i + 2] })
-    return commits
   }
   async workingContent(name: string) {
     const { bytes } = await snapshot(this.root, name)

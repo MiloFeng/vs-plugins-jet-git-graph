@@ -98,13 +98,15 @@ export type LogData = Overview & {
 }
 export type Details = { id: string; body: string; files: FileChange[]; branches: string[] }
 
-export function groups(s: Overview): [string, Ref[]][] {
+export function groups(s: Overview, includeRecent: boolean): [string, Ref[]][] {
   const local = s.refs.filter((r) => !r.remote)
-  return [
-    ['最近', s.recent.flatMap((name) => local.filter((r) => r.name === name))],
+  const result: [string, Ref[]][] = [
     ['本地', local],
     ['远程', s.refs.filter((r) => r.remote)],
   ]
+  if (includeRecent)
+    result.unshift(['最近', s.recent.flatMap((name) => local.filter((r) => r.name === name))])
+  return result
 }
 
 // Pending parent ids occupy stable lanes until that commit is reached.

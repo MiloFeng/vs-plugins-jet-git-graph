@@ -1,16 +1,7 @@
-import { app, button, el, svg, vscode } from './dom'
-import {
-  LogData,
-  Ref,
-  Details,
-  FileChange,
-  Commit,
-  branchOps,
-  commitOps,
-  caption,
-  groups,
-  graph,
-} from './model'
+import { app, button, el, vscode } from './dom'
+import { commitRows, renderDetails } from './historyView'
+import { comparisonView } from './compareView'
+import { LogData, Ref, Details, FileChange, Commit, branchOps, commitOps, caption, groups } from './model'
 let s: LogData,
   chosen = '',
   popup: HTMLElement | undefined,
@@ -45,8 +36,19 @@ function close() {
   popup?.remove()
   menu = popup = undefined
 }
-document.addEventListener('pointerdown', (e) => {
-  if (!menu?.contains(e.target as Node) && !popup?.contains(e.target as Node)) close()
+function dismissOutside(e: Event) {
+  const target = e.target as Node
+  if (menu?.contains(target)) return
+  if (popup?.contains(target)) {
+    menu?.remove()
+    menu = undefined
+  } else close()
+}
+document.addEventListener('pointerdown', dismissOutside, true)
+document.addEventListener('click', dismissOutside, true)
+window.addEventListener('blur', close)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) close()
 })
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') close()
@@ -68,6 +70,7 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
   e.preventDefault()
   menu?.remove()
   menu = el('div', 'popup menu')
+  menu.tabIndex = -1
   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
   if (pair) {
     menu.classList.add('pair')
@@ -147,6 +150,7 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
   position(menu, bounds?.right ?? (pair ? rect.right : e.clientX), bounds ? rect.top : e.clientY)
   if (bounds && menu.offsetLeft < bounds.right && bounds.left > menu.offsetWidth)
     menu.style.left = bounds.left - menu.offsetWidth + 'px'
+  if (!popup) menu.focus({ preventScroll: true })
 }
 function choose(e: MouseEvent, ref: Ref) {
   if (e.metaKey || e.ctrlKey) {
@@ -184,12 +188,12 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
       box.append(b)
     }
   }
-  for (const [group, list] of groups(s)) {
+  for (const [group, list] of groups(s, dropdown)) {
     const visible = list.filter((r) => match(r.name, q))
     if (!visible.length) continue
     const section = el('details')
     section.open = true
-    section.append(el('summary', '', group + '  ' + visible.length))
+    section.append(el('summary', '', dropdown ? group + '  ' + visible.length : group))
     const remotes = new Map<string, HTMLElement>()
     for (const r of visible) {
       let parent: HTMLElement = section
@@ -289,50 +293,9 @@ function rows() {
   const commits = s.commits.filter(
     (c) => (!author.value || c.author === author.value) && (c.title + ' ' + c.id).toLowerCase().includes(q),
   )
-  const layout = graph(commits)
-  const width = 16 * Math.max(2, ...layout.map((x) => x.width)) + 6
-  const color = (lane: number) =>
-    'var(--vscode-charts-' +
-    ['blue', 'green', 'orange', 'purple', 'yellow', 'red'][lane % 6] +
-    ',var(--vscode-foreground))'
-  const labels = new Map<string, HTMLElement[]>()
-  for (const r of s.refs) {
-    const a = labels.get(r.oid) ?? []
-    a.push(el('span', r.remote ? 'tag remote' : 'tag', r.name))
-    labels.set(r.oid, a)
-  }
-  const fragment = document.createDocumentFragment()
-  commits.forEach((c, i) => {
-    const { col, edges } = layout[i],
-      x = (v: number) => v * 16 + 10
-    const diagram = svg('svg', { width, height: 26 })
-    if (!q && !author.value) {
-      if (i && layout[i - 1].edges.some(([, j]) => j === col))
-        diagram.append(svg('path', { d: 'M' + x(col) + ' 0v13', stroke: color(col) }))
-      for (const [a, b] of edges) {
-        const start = a === col ? 13 : 0
-        diagram.append(
-          svg('path', {
-            d: `M${x(a)} ${start} C${x(a)} 21 ${x(b)} 17 ${x(b)} 26`,
-            stroke: color(b),
-            fill: 'none',
-            'stroke-width': 1.6,
-          }),
-        )
-      }
-    }
-    diagram.append(svg('circle', { cx: x(col), cy: 13, r: c.id === s.head ? 5 : 3.7, fill: color(col) }))
-    const row = button('', () => select(c), 'row', c.title + ' · ' + c.id)
-    row.dataset.id = c.id
-    row.oncontextmenu = (e) => {
-      select(c)
-      actions(e, undefined, c)
-    }
-    const title = el('span', 'title')
-    if (c.id === s.head) title.append(el('span', 'tag head', 'HEAD'))
-    title.append(...(labels.get(c.id) ?? []), document.createTextNode(c.title))
-    row.append(diagram, title, el('span', 'author', c.author), el('time', '', c.date.slice(2, 10)))
-    fragment.append(row)
+  const fragment = commitRows(commits, s.refs, s.head, !q && !author.value, select, (e, c) => {
+    select(c)
+    actions(e, undefined, c)
   })
   if (!commits.length)
     fragment.append(el('p', 'muted', s.commits.length ? '当前已加载的记录中无匹配项' : '暂无提交'))
@@ -344,45 +307,13 @@ function rows() {
 function info(d: Details) {
   const c = s.commits.find((x) => x.id === chosen)
   if (!c || c.id !== d.id) return
-  const tree = el('div', 'scroll files'),
-    dirs = new Map<string, HTMLElement>([['', tree]])
-  d.files.forEach((file, index) => {
-    const parts = file.path.split('/'),
-      name = parts.pop()
-    let key = '',
-      parent: HTMLElement = tree
-    for (const part of parts) {
-      key += '/' + part
-      if (!dirs.has(key)) {
-        const folder = el('details')
-        folder.open = true
-        folder.append(el('summary', '', part))
-        parent.append(folder)
-        dirs.set(key, folder)
-      }
-      parent = dirs.get(key)!
-    }
-    parent.append(
-      button(
-        file.status + '   ' + name,
-        () => send('diff', { id: c.id, index }),
-        'file ' + file.status,
-        file.path,
-      ),
-    )
-  })
-  const meta = el('div', 'meta')
-  meta.append(
-    el('strong', '', c.id.slice(0, 9) + '  ·  ' + c.author),
-    el('div', 'muted', c.email + ' · ' + new Date(c.date).toLocaleString()),
-    el('p', '', d.body.trim()),
-    el('div', 'muted', d.branches.join('  ·  ')),
-  )
-  detail.replaceChildren(
-    el('div', 'tools', '变更文件  ' + d.files.length + '    ·    单击查看 Diff'),
-    tree,
-    meta,
-  )
+  renderDetails(detail, c, d, (index) => send('diff', { id: c.id, index }))
+}
+let comparing: ReturnType<typeof comparisonView> | undefined
+function leaveComparison() {
+  comparing?.close()
+  comparing = undefined
+  app.classList.remove('comparing')
 }
 search.oninput = () => branches(refs, search.value)
 query.oninput = author.onchange = rows
@@ -391,6 +322,7 @@ window.addEventListener('message', ({ data: m }) => {
   if (m.type === 'empty') {
     if (typeof m.message !== 'string') return
     close()
+    leaveComparison()
     app.replaceChildren(
       el('p', 'muted', m.message),
       button('重新加载', () => send('ready')),
@@ -399,6 +331,22 @@ window.addEventListener('message', ({ data: m }) => {
   }
   // Ignore transient updates before the first log or after the repository is closed.
   if (m.type !== 'log' && (!s || !app.contains(header))) return
+  if (m.type === 'comparison') {
+    if (typeof m.key !== 'string') return
+    if (
+      m.event === 'open' &&
+      Array.isArray(m.refs) &&
+      m.refs.length === 2 &&
+      m.refs.every((ref: Ref) => typeof ref?.name === 'string' && typeof ref.oid === 'string')
+    ) {
+      close()
+      leaveComparison()
+      comparing = comparisonView(m.key, m.refs, leaveComparison)
+      app.classList.add('comparing')
+      app.append(comparing.root)
+    } else if (comparing?.key === m.key) comparing?.receive(m)
+    return
+  }
   const d = m.data
   if (m.type === 'details') {
     if (
@@ -433,6 +381,7 @@ window.addEventListener('message', ({ data: m }) => {
   const old = s
   const changedRepo = old?.repos[old.index] !== d.repos[d.index]
   const validSelection = selection.every((id) => d.refs.some((r: Ref) => r.full === id))
+  if (changedRepo || m.openBranches) leaveComparison()
   if (changedRepo || !keepPair || !validSelection) close()
   s = m.data
   if (changedRepo || old.branch !== s.branch) {
