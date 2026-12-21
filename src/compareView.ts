@@ -58,7 +58,8 @@ export function comparisonView(key: string, refs: Ref[], leave: () => void) {
       active: Commit | undefined,
       more = false,
       file = '',
-      loading = true
+      loading = true,
+      failure: string | undefined
     const request = (op: string, fields = {}) => send(op, { side, ...fields })
 
     function clear() {
@@ -76,6 +77,10 @@ export function comparisonView(key: string, refs: Ref[], leave: () => void) {
       request('detail', { id: c.id })
     }
     function render() {
+      if (failure !== undefined) {
+        list.replaceChildren(el('p', 'warn', failure), button('重新加载', reload))
+        return
+      }
       const q = text.value.trim().toLowerCase()
       const visible = commits.filter(
         (c) =>
@@ -119,6 +124,10 @@ export function comparisonView(key: string, refs: Ref[], leave: () => void) {
       const next = path.value.replace(/\/+$/, '')
       if (next === file) return
       file = next
+      reload()
+    }
+    function reload() {
+      failure = undefined
       commits = []
       more = false
       loading = true
@@ -150,6 +159,7 @@ export function comparisonView(key: string, refs: Ref[], leave: () => void) {
         )
       ) {
         loading = false
+        failure = undefined
         more = m.more
         if (!m.append) {
           commits = []
@@ -165,15 +175,9 @@ export function comparisonView(key: string, refs: Ref[], leave: () => void) {
         render()
       } else if (m.event === 'error' && m.path === file) {
         loading = false
-        list.replaceChildren(
-          el('p', 'warn', String(m.message)),
-          button('重新加载', () => {
-            loading = true
-            clear()
-            render()
-            request('path', { path: file })
-          }),
-        )
+        failure = String(m.message || '读取提交失败')
+        clear()
+        render()
       } else if (
         m.event === 'details' &&
         active &&

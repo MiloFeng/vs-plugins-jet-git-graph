@@ -215,7 +215,17 @@ async function run() {
     assert.equal(await log.locator('.menu').getByText('转到父提交').isDisabled(), true)
     await log.locator('.menu').getByText('复制修订号').click()
     assert.equal((await log.evaluate(() => window.output)).op, 'copy')
-    await log.locator('.branch').click()
+    // FT-02: a second trigger click must close both levels, including the hover menu.
+    const branchButton = log.locator('header .branch')
+    await branchButton.click()
+    await log.locator('.branches [data-ref="refs/heads/topic"]').hover()
+    await log.locator('.menu').waitFor()
+    await branchButton.click()
+    assert.equal(await log.locator('.popup').count(), 0)
+    await branchButton.click()
+    await branchButton.click()
+    assert.equal(await log.locator('.popup').count(), 0)
+    await branchButton.click()
     await log.locator('.popup input').fill('ftst')
     await log.locator('.popup details button').first().hover()
     await log
@@ -303,8 +313,35 @@ async function run() {
       parents: [],
       date: '2026-12-15T15:32:00+08:00',
     })
-    await compare({ event: 'page', side: 0, path: '', commits: [] })
+    // FT-08: filtering a failed query cannot establish branch containment.
     await compare({ event: 'page', side: 1, path: '', commits: [commit('b', unsafe)], more: true })
+    await compare({ event: 'error', side: 0, path: '', message: 'Error: git log failed' })
+    const retry = upper.getByText('重新加载')
+    const assertFailure = async () => {
+      assert.match(await upper.innerText(), /git log failed/)
+      assert.doesNotMatch(await upper.innerText(), /包含来自|没有匹配/)
+      assert.equal(await retry.count(), 1)
+      assert.equal(await lower.locator('.row').count(), 1)
+    }
+    await upper.locator('input').first().fill('abc')
+    await assertFailure()
+    await upper.locator('input').first().fill('')
+    await assertFailure()
+    await upper.locator('input[type=date]').fill('2026-12-15')
+    await upper.locator('input[type=date]').fill('')
+    await upper.locator('select').dispatchEvent('change')
+    await assertFailure()
+    await retry.click()
+    assert.deepEqual(await log.evaluate(() => window.output), {
+      type: 'comparison',
+      key: 'session',
+      side: 0,
+      op: 'path',
+      path: '',
+    })
+    assert.match(await upper.innerText(), /正在比较/)
+    assert.equal(await retry.count(), 0)
+    await compare({ event: 'page', side: 0, path: '', commits: [] })
     assert.match(await upper.innerText(), /local 包含来自 origin\/master 的所有提交/)
     assert.equal(await lower.locator('img').count(), 0)
     await lower.locator('.more').click()
@@ -341,9 +378,15 @@ async function run() {
     await compare({ event: 'details', side: 0, data: details('a') })
     assert.match(await upper.innerText(), /selected a/)
     assert.match(await lower.innerText(), /selected c/)
+    await compare({ event: 'error', side: 0, path: '', message: 'Error: git log failed' })
+    await upper.locator('select').selectOption('Demo')
+    assert.equal(await retry.count(), 1)
+    assert.match(await lower.innerText(), /selected c/)
     await upper.getByPlaceholder('路径：所有').fill('src')
     await upper.getByPlaceholder('路径：所有').press('Enter')
     assert.equal((await log.evaluate(() => window.output)).path, 'src')
+    await compare({ event: 'error', side: 0, path: '', message: 'stale error' })
+    assert.match(await upper.innerText(), /正在比较/)
     await compare({ event: 'page', side: 0, path: 'src', commits: [] })
     assert.match(await upper.innerText(), /没有匹配/)
     await log.getByTitle('关闭比较，返回分支图').click()

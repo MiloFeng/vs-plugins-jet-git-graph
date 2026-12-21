@@ -38,7 +38,8 @@ function close() {
 }
 function dismissOutside(e: Event) {
   const target = e.target as Node
-  if (menu?.contains(target)) return
+  // The trigger handles its own toggle after the capture phase.
+  if (menu?.contains(target) || (popup && header.querySelector('.branch')?.contains(target))) return
   if (popup?.contains(target)) {
     menu?.remove()
     menu = undefined
@@ -235,6 +236,7 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
   if (q && !box.querySelector('details')) box.append(el('p', 'muted', '没有匹配的分支'))
 }
 function dropdown(e: MouseEvent) {
+  if (popup) return close()
   close()
   const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
   popup = el('div', 'popup branches')

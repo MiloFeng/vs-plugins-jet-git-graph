@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 1.2.2
+
+- **EN** — Filtering after a failed comparison keeps the error and retry button visible. Clicking the branch button again closes the picker and its submenu.
+- **中文** — 分支比较读取失败后，修改筛选条件会保留错误提示和重新加载按钮，避免误报分支包含关系。再次点击顶部分支按钮可收起弹窗和子菜单。
+
 ## 1.2.1
 
 - **EN** — Selecting two branches now highlights them without opening a menu. Right-click either selected branch to compare commits or files.
