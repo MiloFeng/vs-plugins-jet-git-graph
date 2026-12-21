@@ -20,8 +20,10 @@ Switching branches, inspecting commit history, and resolving merge conflicts sho
 
 ### Key Features
 
-- **Three-Column Git Branch Graph & Native Diff** — Filter branches (`全部 / HEAD / 本地 / 远程`) on the left, browse the graph with an author filter and message or hash search in the center, and inspect changed files as a directory tree on the right. Click any file to open VS Code's native read-only Diff view (up to 2 MB per side). Multi-repo workspaces can switch active repositories via the top-left selector.
-- **Two-Entry Targeted Branch & Commit Actions** — Launch branch actions from either the status bar or the panel's top-right branch popover: pick a target branch, then choose **Checkout**, **Merge into Current**, **Rebase Current onto Target**, or **Create & Checkout New Branch**. Right-click commits for **Cherry-Pick**, **Reset (Soft / Mixed / Hard)**, **Revert**, **New Branch**, or **Copy Hash** — with modal confirmation on high-risk actions and `reset --hard`.
+- **Three-Column Git Branch Graph & Native Diff** — Browse `全部 / HEAD` and clean `本地 / 远程` branch groups on the left, explore the multi-lane commit graph with author filtering and text/hash search in the center, and inspect changed files as a directory tree on the right. Click any file to open VS Code's native read-only Diff view (up to 2 MB per side). Multi-repo workspaces can switch active repositories via the top-left selector.
+- **Unified Searchable Branch Picker & Targeted Actions** — Open the shared searchable branch picker from either the status bar or the panel's top-right branch button, with built-in **Fetch** and per-remote grouping (including remote names containing slashes). Hover or select any branch to run **Checkout**, **Checkout & Rebase**, **Pull (Merge / Rebase)**, **Merge into Current**, **Rebase Current onto Target**, **New Branch**, **New Worktree**, **Compare with Current / Working Tree**, or **Delete Local Branch** — with branch write operations safely disabled during conflicts or active Git operations.
+- **Dual-Branch Stacked Comparison & Working Tree Diff** — Select one branch in the left tree and `Cmd`-click (macOS) or `Ctrl`-click (Windows/Linux) another, then right-click either selected branch to **Compare Branches (比较分支)** in two stacked panes or **Show File Diff (显示文件差异)**. Each pane loads 250 commits at a time with independent text/hash, author, date, and repository-relative path filters (supporting both `/` and `\`), full changed-file trees, commit details, and error-preserving reload.
+- **Grouped Commit Context Menu & Safe Push** — Right-click any commit for **Copy Hash**, **Copy Agent Context**, **Create Patch**, **Cherry-Pick**, **Checkout Revision**, **Browse Repository at Revision**, **Compare with Local**, **Reset (Soft / Mixed / Hard)**, **Revert**, **Undo**, **Reword**, **Fixup**, **Squash**, **Drop**, **Interactive Rebase**, **Push Up to Commit** (fast-forward only, supports merge history, never force-pushes), **New Branch**, **New Tag**, and **Parent / Child Navigation** — with modal confirmation on high-risk actions.
 - **Editable 3-Way Conflict Merge Editor** — When Merge, Rebase, Cherry-Pick, or Revert conflicts occur, open the conflict queue from the status bar warning, panel button, or **JetGit: 处理冲突**. Compare stage 2 (left / Ours) vs. stage 3 (right / Theirs) around an editable center result pane with syntax highlighting, ordered dual-side accept (`»` / `«`), ignore (`×`), confirm (`✓`), non-conflicting auto-apply, undo/redo, line-ending preservation (LF/CRLF), modify/delete conflict protection, empty cherry-pick skip recovery, and pre-write overwrite checks.
 - **Manual & Configurable AutoFetch** — Trigger `git fetch` manually anytime, or let background `git fetch --prune` (never pulls) run on a configurable interval (default **10 minutes**). Automatically pauses while conflicts, `.git/index.lock`, or in-progress merge/rebase/cherry-pick/revert operations are active.
 
@@ -29,19 +31,29 @@ Switching branches, inspecting commit history, and resolving merge conflicts sho
 
 1. **Explore History & Inspect Native Diffs**
    - Open a trusted local Git repository in VS Code Desktop and switch to the bottom **Git** panel (or run **JetGit: 打开分支图** from the Command Palette).
-   - Filter by branch or author and search loaded commits by message or hash. Click any file in the right-hand tree to inspect its native read-only Diff.
+   - Filter branches from the simplified `本地 / 远程` tree, filter by author, or search loaded commits by message or hash. Click any file in the right-hand tree to inspect its native read-only Diff.
 
    ![JetGit Graph Three-Column Commit Graph and Changed Files Tree](assets/01-git-graph.png)
 
-2. **Run Targeted Branch & Commit Operations**
-   - Click the branch indicator in the VS Code status bar or panel top-right (or run **JetGit: 分支操作**), select a local/remote branch, and choose Checkout, Merge, Rebase, or New Branch.
-   - In the left tree, select one branch and Cmd-click (macOS) or Ctrl-click (Windows/Linux) another. Right-click either selected branch and choose **比较分支** to see commits unique to the first selection above and the second below. Each pane loads 250 commits at a time. Filter loaded commits by text, hash, author or date. Enter a repository-relative path to reload that history. Select a commit to inspect its files and open a diff. Close with × and reopen to compare updated tips. The separate file comparison runs from the first selection to the second. Working tree comparison uses saved tracked files, including staged changes.
-   - Right-click a commit to browse files, export a patch, compare with local files, copy context to the clipboard, create a tag, or navigate parents and loaded children.
-   - Undo keeps the latest commit staged. Fixup and Squash create staged-content commits for a subsequent interactive rebase with autosquash. Older commit messages use Git’s sequence editor in the integrated terminal. History changes require a linear range. Push targets the configured upstream through the selected commit and never forces an update.
+2. **Use the Unified Branch Picker & Targeted Branch Operations**
+   - Click the branch indicator in the VS Code status bar or panel top-right (or run **JetGit: 分支操作**), search across local and per-remote branch groups, trigger **Fetch** inline, and choose Checkout, Checkout & Rebase, Pull, Merge, Rebase, New Branch, New Worktree, Compare, or Delete.
+   - Click the branch trigger again, click outside, or press `Esc` to dismiss the picker and its submenu cleanly. During conflicts or in-progress Git operations, mutating branch actions are automatically disabled.
 
-   ![JetGit Graph Two-Step Targeted Branch Menu](assets/02-branch-actions.png)
+   ![JetGit Graph Unified Searchable Branch Picker and Targeted Actions](assets/02-branch-actions.png)
 
-3. **Resolve Conflicts in the Editable 3-Way Merge Editor**
+3. **Compare Two Branches in Stacked Panes & Working Tree Diff**
+   - In the left tree, select one branch and `Cmd`-click (macOS) or `Ctrl`-click (Windows/Linux) another. Right-click either selected branch and choose **比较分支** to view commits unique to the first selection above and the second below.
+   - Each pane loads 250 commits at a time and offers independent text/hash, author, date, and repository-relative path filters (supports both `/` and `\`; enter `/` to clear). Select any commit to inspect its files and open a diff, or click **显示文件差异** to diff the two tips directly. Working tree comparison reads saved tracked files, including staged changes. Close with `×` and reopen to compare updated tips.
+
+   ![JetGit Graph Dual-Branch Stacked Comparison View](assets/04-branch-compare.png)
+
+4. **Run Grouped Commit Actions, History Editing & Safe Push**
+   - Right-click a commit to browse repository files at that revision, export a patch, compare with local files, copy commit context to the clipboard, create a branch or tag, or navigate to parent and loaded child commits.
+   - **Undo** keeps the latest commit's changes staged. **Fixup** and **Squash** create staged-content commits for a subsequent interactive rebase with autosquash. Older commit messages open Git's sequence editor in the integrated terminal. History rewrites require a linear range, while **Push Up to Commit** allows fast-forward pushes across merges to the configured upstream and never forces an update.
+
+   ![JetGit Graph Grouped Commit Context Menu](assets/05-commit-actions.png)
+
+5. **Resolve Conflicts in the Editable 3-Way Merge Editor**
    - When conflicts appear, click the status bar conflict indicator or run **JetGit: 处理冲突**.
    - Choose a quick one-side accept or open the 3-way merge editor: accept left/right in any order, edit the center pane freely, confirm manual blocks (`✓`), and click **应用并标记已解决 (Apply & Mark Resolved)**.
    - During a rebase, the left pane shows the new base and the right pane shows the commit being replayed. Applying the result writes and stages the file. Check all staged changes before continuing.
@@ -145,8 +157,10 @@ Use Node.js 22 or later, npm and Git. Run `npm ci`, then `npm test` to type-chec
 
 ### 核心功能
 
-- **三栏分支图与原生 Diff**：左侧按「全部 / HEAD / 本地 / 远程」筛选分支；中间展示多泳道彩色提交图，支持按作者、关键词或哈希过滤已加载提交；右侧以目录树展示变更文件与提交信息，单击即可打开 VS Code 原生只读 Diff（单侧上限 2 MB）。多仓库工作区可在左上角下拉框切换目标仓库。
-- **双入口定向分支与提交操作**：状态栏分支入口与面板右上角分支弹窗均支持两步式操作：先选目标分支，再选择「签出」「合并到当前分支」「将当前分支变基到目标」或「从该分支新建并签出」。提交列表右键支持 **Cherry-Pick（优选）**、**Reset（Soft / Mixed / Hard）**、**Revert（还原）**、基于提交新建分支与复制哈希；高风险操作与 `reset --hard` 均配有模态二次确认。
+- **三栏分支图与原生 Diff**：左侧采用精简的「全部 / HEAD」与「本地 / 远程」分组浏览分支；中间展示多泳道彩色提交图，支持按作者、关键词或哈希过滤已加载提交；右侧以目录树展示变更文件与提交详情，单击即可打开 VS Code 原生只读 Diff（单侧上限 2 MB）。多仓库工作区可在左上角下拉框切换目标仓库。
+- **双入口统一分支菜单与定向操作**：状态栏与面板右上角共用支持搜索、内置 **Fetch** 与按远端分组（兼容含斜杠的远端名称）的分支选择器；选中目标分支即可执行签出、签出并变基、使用合并/变基拉入、合并到当前分支、变基到目标分支、新建分支、新建工作树、比较当前分支/工作树或删除本地分支。冲突或进行中 Git 操作期间自动禁用分支写操作。
+- **上下双栏分支比较与工作树差异**：在左侧分支树选中一个分支后，按住 `⌘`（Windows/Linux 按 `Ctrl`）选中第二个分支，右键任一已选分支即可进入「比较分支」上下双栏视图或「显示文件差异」。上下两栏各按 250 条分页加载，各自支持文本/哈希、用户、日期与仓库相对路径筛选（兼容 `/` 与反斜杠 `\`），支持独立查看提交文件树与详情，读取失败后保留错误与重试入口。
+- **分组提交右键菜单与安全推送**：提交右键按功能分组提供复制修订号、复制智能体上下文、创建补丁、优选（Cherry-Pick）、签出修订、在修订版中显示仓库、与本地比较、重置（Soft / Mixed / Hard）、还原、撤消、编辑提交消息、Fixup、压缩、删除提交、交互式变基、推送此前所有提交（支持含合并提交的快进推送，绝不强推）、新建分支/标记以及父子提交导航；高风险操作均配有二次确认。
 - **可编辑的三栏冲突合并器**：发生 Merge、Rebase、Cherry-Pick 或 Revert 冲突时，可从状态栏警告、面板按钮或命令 **JetGit: 处理冲突** 进入。左侧为索引阶段 2（变基时为基线），右侧为阶段 3（变基时为重放提交），中栏支持直接编辑与语法着色；支持按点击顺序采纳双侧（`»` / `«`）、忽略（`×`）、确认手动块（`✓`）、应用非冲突变更、全部接受左/右侧与撤销重做；完整保护 LF/CRLF 换行规则、修改/删除冲突、空优选跳过恢复与写入前防覆盖校验。
 - **手动与可配置自动 Fetch**：默认每 **10 分钟** 对当前仓库执行 `git fetch --prune`（不执行 Pull），可通过状态栏 **AutoFetch** 或设置随时启停与调整间隔；仓库处于冲突、索引锁或进行中的合并/变基/优选/还原状态时自动暂停。
 
@@ -154,19 +168,29 @@ Use Node.js 22 or later, npm and Git. Run `npm ci`, then `npm test` to type-chec
 
 1. **查看分支图与提交变更**
    - 在 VS Code 桌面版打开受信任的本地 Git 仓库，切换至底部 **Git** 面板（或运行命令 **JetGit: 打开分支图**）。
-   - 在左侧筛选分支，在顶部按作者筛选，或输入关键词、哈希搜索已加载的提交。选中提交后，单击右侧文件即可打开原生只读 Diff。
+   - 在左侧精简的「本地 / 远程」分支树中筛选分支，在顶部按作者筛选，或输入关键词、哈希搜索已加载提交。选中提交后，单击右侧文件即可打开原生只读 Diff。
 
    ![JetGit Graph 三栏分支图与变更文件树](assets/01-git-graph.png)
 
-2. **双入口执行定向分支与提交操作**
-   - 点击状态栏分支项或面板右上角分支按钮（或运行 **JetGit: 分支操作**），先搜索目标分支，再选择签出、合并、变基或新建分支。
-   - 左侧选一个分支，再按住 ⌘（Windows/Linux 用 Ctrl）点击另一个。右键点击任一已选分支，选择「比较分支」，上栏列出先选分支独有的提交，下栏列出后选分支独有的提交。两栏各按 250 条加载。文本、哈希、用户和日期筛选已加载的提交，输入仓库相对路径并按回车可重新查询该路径的历史。点击提交查看右侧详情，点击文件打开 Diff。比较固定在打开时的版本，点 × 返回分支图后可重新比较。选择「显示文件差异」可按先选到后选的方向直接查看 Diff。单分支右键可比较当前分支或工作树。工作树比较读取磁盘上已跟踪的文件，包含暂存改动，未保存的编辑和未跟踪文件不计入。
-   - 提交右键可以浏览修订版文件、创建补丁、与本地比较、复制智能体上下文到剪贴板、新建标记、跳转到父提交或已加载的子提交。
-   - 撤消最新提交会将改动保留在暂存区。Fixup 和压缩使用暂存内容生成待合入提交，再通过交互式变基自动整理。旧提交消息通过集成终端中的 Git 序列编辑器修改。改写历史仅支持线性范围。推送仅针对已配置的上游，截止到所选提交，不强推。
+2. **双入口搜索分支与定向操作**
+   - 点击状态栏分支项或面板右上角分支按钮（或运行 **JetGit: 分支操作**），可搜索本地与按远端分组的远程分支、直接触发 **Fetch**，并在子菜单中执行签出、签出并变基、拉取、合并、变基、新建分支/工作树、比较或删除分支。
+   - 再次点击分支按钮、点击空白处或按 `Esc` 即可收起弹窗与子菜单；发生冲突或有进行中操作时自动禁用分支写操作。
 
-   ![JetGit Graph 双入口两步式定向分支菜单](assets/02-branch-actions.png)
+   ![JetGit Graph 统一分支选择器与定向操作菜单](assets/02-branch-actions.png)
 
-3. **使用三栏合并器解决冲突**
+3. **上下双栏比较分支与工作树差异**
+   - 左侧选一个分支，再按住 `⌘`（Windows/Linux 用 `Ctrl`）点击另一个，右键点击任一已选分支选择「比较分支」：上栏列出先选分支独有的提交，下栏列出后选分支独有的提交。
+   - 两栏各按 250 条加载，各自支持文本、哈希、用户和日期筛选；输入仓库相对路径（支持 `/` 与反斜杠 `\`，输入 `/` 可清除）并按回车可重新查询该路径的历史。点击提交查看右侧变更与详情，点右上角「显示文件差异」可直接对比两个分支的文件差异，点 `×` 返回分支图后可重新比较最新提交。单分支右键还可比较当前分支或工作树（读取磁盘已跟踪文件，含暂存改动）。
+
+   ![JetGit Graph 上下双栏分支比较视图](assets/04-branch-compare.png)
+
+4. **分组提交操作、历史整理与安全推送**
+   - 提交右键可以浏览修订版文件、创建补丁、与本地比较、复制智能体上下文到剪贴板、新建分支/标记，或跳转到父提交与已加载的子提交。
+   - 撤消最新提交会将改动保留在暂存区；Fixup 和压缩使用暂存内容生成待合入提交，配合交互式变基自动整理；旧提交消息通过集成终端中的 Git 序列编辑器修改。改写历史仅支持线性范围；「推送此前所有提交」支持包含合并提交的快进推送至已配置上游，且绝不强推。
+
+   ![JetGit Graph 分组提交右键操作菜单](assets/05-commit-actions.png)
+
+5. **使用三栏合并器解决冲突**
    - 出现冲突后点击状态栏冲突提示或运行 **JetGit: 处理冲突**，可直接接受单侧，或打开三栏合并器逐块采纳左侧/右侧、在中栏自由编辑并点 `✓` 确认，最后点击 **应用并标记已解决**。
    - 变基时，左侧是新的基线，右侧是正在重放的提交。应用结果会写入并暂存该文件，继续前请检查全部暂存内容。
 
