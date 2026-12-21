@@ -184,7 +184,7 @@ export class Repo {
     }
   }
   async overview(signal?: AbortSignal): Promise<Overview> {
-    const [state, head, branch, list, reflog] = await Promise.all([
+    const [state, head, branch, list, reflog, remoteList] = await Promise.all([
       this.state(signal),
       this.git(['rev-parse', '-q', '--verify', 'HEAD'], signal, [1]),
       this.git(['symbolic-ref', '-q', '--short', 'HEAD'], signal, [1]),
@@ -199,22 +199,23 @@ export class Repo {
         signal,
       ),
       this.git(['reflog', '-60', '--format=%gs', 'HEAD', '--'], signal, [128]),
+      this.git(['remote'], signal),
     ])
+    // A remote name may itself contain slashes. Resolve the longest configured prefix once.
+    const remotes = remoteList
+      .split('\n')
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length)
     const refs = list
       .split('\n')
       .filter(Boolean)
       .flatMap((line) => {
         const [full, oid, symbolic] = line.split('\0')
-        return symbolic
-          ? []
-          : [
-              {
-                full,
-                oid: hash(oid),
-                name: full.replace(/^refs\/(heads|remotes)\//, ''),
-                remote: full.startsWith('refs/remotes/'),
-              },
-            ]
+        if (symbolic) return []
+        const name = full.replace(/^refs\/(heads|remotes)\//, '')
+        const remote = full.startsWith('refs/remotes/')
+        const remoteName = remote ? remotes.find((r) => name.startsWith(r + '/')) : undefined
+        return [{ full, oid: hash(oid), name, remote, remoteName }]
       })
     const recent = [
       ...new Set(
@@ -390,11 +391,14 @@ export class Repo {
   async requireClean() {
     if (await this.git(['status', '--porcelain', '-uno'])) throw Error('请先提交或储藏工作树和暂存区的改动')
   }
-  async checkHistory(s: Overview, id: string) {
+  private async checkAncestor(s: Overview, id: string) {
     if (s.current === 'HEAD' || !s.head || s.op || s.conflicts.length) throw Error('请切换到正常的本地分支')
-    const range = hash(id) + '..' + hash(s.head)
-    if ((await this.git(['merge-base', id, s.head], undefined, [1])).trim() !== id)
+    if ((await this.git(['merge-base', hash(id), hash(s.head)], undefined, [1])).trim() !== id)
       throw Error('所选提交不属于当前分支')
+  }
+  async checkHistory(s: Overview, id: string) {
+    await this.checkAncestor(s, id)
+    const range = id + '..' + s.head
     if (
       (await this.git(['rev-list', '--merges', '-1', range, '--'])).trim() ||
       (await this.git(['show', '-s', '--format=%P', id, '--'])).trim().includes(' ')
@@ -427,11 +431,12 @@ export class Repo {
   }
   private async checkout(ref: Ref) {
     if (!ref.remote) return this.git(['switch', '--no-guess', '--', ref.name])
+    if (!ref.remoteName) throw Error('远端不存在')
     return this.git([
       'switch',
       '--track',
       '-c',
-      await this.name(ref.name.slice(ref.name.indexOf('/') + 1)),
+      await this.name(ref.name.slice(ref.remoteName.length + 1)),
       '--',
       ref.full,
     ])
@@ -444,7 +449,9 @@ export class Repo {
       const ref =
         typeof target === 'string'
           ? undefined
-          : now.refs.find((r) => r.full === target.full && r.oid === target.oid)
+          : now.refs.find(
+              (r) => r.full === target.full && r.oid === target.oid && r.remoteName === target.remoteName,
+            )
       if (typeof target !== 'string' && !ref) throw Error('分支已更新，请刷新')
       const id = hash(typeof target === 'string' ? target : target.oid)
       if (ref) await this.name(ref.name)
@@ -466,9 +473,8 @@ export class Repo {
         case 'pullRebase':
         case 'pullMerge': {
           if (!ref?.remote) throw Error('请选择远程分支')
-          const remote = ref.name.split('/')[0]
-          if (remote.startsWith('-') || !(await this.git(['remote'])).split('\n').includes(remote))
-            throw Error('远端不存在')
+          const remote = ref.remoteName
+          if (!remote || remote.startsWith('-') || remote === '.') throw Error('远端不存在')
           return this.git([
             'pull',
             op === 'pullRebase' ? '--rebase' : '--no-rebase',
@@ -478,27 +484,27 @@ export class Repo {
             'refs/heads/' + ref.name.slice(remote.length + 1),
           ])
         }
+        case 'push': {
+          await this.checkAncestor(now, id)
+          const destination = await this.upstream(now.current)
+          if (destination !== value) throw Error('上游已变化，请重新选择')
+          const [remote, branch] = destination.split('\0')
+          return this.git([
+            'push',
+            '--no-force',
+            '--recurse-submodules=no',
+            '--no-follow-tags',
+            '--',
+            remote,
+            id + ':' + branch,
+          ])
+        }
         case 'undo':
         case 'reword':
         case 'drop':
         case 'fixup':
-        case 'squash':
-        case 'push': {
+        case 'squash': {
           await this.checkHistory(now, id)
-          if (op === 'push') {
-            const destination = await this.upstream(now.current)
-            if (destination !== value) throw Error('上游已变化，请重新选择')
-            const [remote, branch] = destination.split('\0')
-            return this.git([
-              'push',
-              '--no-force',
-              '--recurse-submodules=no',
-              '--no-follow-tags',
-              '--',
-              remote,
-              id + ':' + branch,
-            ])
-          }
           if (op === 'fixup' || op === 'squash') {
             if (!value || value !== (await this.indexTree())) throw Error('暂存内容已变化，请重新确认')
             return this.git(['commit', '--no-edit', '--' + op + '=' + id])

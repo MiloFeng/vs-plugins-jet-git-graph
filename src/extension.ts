@@ -138,7 +138,7 @@ class Workspace {
       explanation += ' ' + value + '（分离 HEAD）'
     } else if (op === 'push') {
       value = await this.repo.upstream(s.current)
-      explanation = '推送截至 ' + id + ' 的提交到 ' + value.replace('\0', '/') + '（不强推）'
+      explanation = '推送截至 ' + id + ' 的提交到 ' + value.replace('\0refs/heads/', '/') + '（不强推）'
     } else if (op === 'reword') {
       const old = await this.repo.git(['show', '-s', '--format=%B', id, '--'])
       const [title, ...body] = old.trimEnd().split('\n')

@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 1.2.3
+
+- **EN** — Allow fast-forward pushes across merges. Handle remote names containing slashes and Windows-style relative paths in comparisons. Disable branch changes during conflicts and clarify detached HEAD and empty branch lists.
+- **中文** — 支持快进推送含合并提交的历史，修复含斜杠的远端分组、拉取与签出。比较筛选支持反斜杠相对路径。冲突期间禁用分支写操作，简化分离 HEAD 显示并补充空分支提示。
+
 ## 1.2.2
 
 - **EN** — Filtering after a failed comparison keeps the error and retry button visible. Clicking the branch button again closes the picker and its submenu.

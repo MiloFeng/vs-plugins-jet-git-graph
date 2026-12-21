@@ -110,6 +110,7 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
         close()
         send(ref ? 'branch' : 'commit', { ref: ref?.full, id: c?.id, op })
       })
+      const blocked = ref && (s.op || s.locked || s.conflicts.length) && op !== 'compare' && op !== 'working'
       const disabled = ref
         ? (current && ['switch', 'switchRebase', 'compare', 'merge', 'rebase'].includes(op)) ||
           (op === 'deleteBranch' && (current || ref.remote)) ||
@@ -119,6 +120,7 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
           (op === 'undo' && (s.head !== c!.id || c!.parents.length !== 1)) ||
           (['pick', 'revert'].includes(op) && c!.parents.length > 1)
       if (
+        blocked ||
         disabled ||
         (c &&
           ((op === 'drop' && c.parents.length !== 1) ||
@@ -126,7 +128,11 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
               (s.current === 'HEAD' || s.op || s.conflicts.length))))
       ) {
         item.disabled = true
-        item.title = op === 'child' ? '当前已加载的记录中没有子提交' : '当前选择不支持此操作'
+        item.title = blocked
+          ? '请先完成当前 Git 操作或解决冲突'
+          : op === 'child'
+            ? '当前已加载的记录中没有子提交'
+            : '当前选择不支持此操作'
       }
       if (
         [
@@ -176,7 +182,7 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
   if (!dropdown) {
     for (const [ref, text] of [
       ['', '◎  全部'],
-      ['HEAD', '◉  HEAD · ' + s.current],
+      ['HEAD', s.current === 'HEAD' ? '◉  HEAD' : '◉  HEAD · ' + s.current],
     ]) {
       const b = button(text, () => {
         selection = []
@@ -197,8 +203,8 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
     const remotes = new Map<string, HTMLElement>()
     for (const r of visible) {
       let parent: HTMLElement = section
-      if (r.remote && dropdown) {
-        const remote = r.name.split('/')[0]
+      const remote = dropdown && r.remote ? r.remoteName : undefined
+      if (remote) {
         if (!remotes.has(remote)) {
           const folder = el('details')
           folder.open = true
@@ -210,7 +216,7 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
       }
       const b = button(
         (r.remote ? '↳  ' : r.name === s.current ? '◆  ' : '⑂  ') +
-          (r.remote && dropdown ? r.name.slice(r.name.indexOf('/') + 1) : r.name),
+          (remote ? r.name.slice(remote.length + 1) : r.name),
         (e) => (dropdown ? actions(e, r) : choose(e, r)),
         '',
         r.full,
@@ -233,7 +239,8 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
     box.append(section)
   }
   if (!dropdown) highlight()
-  if (q && !box.querySelector('details')) box.append(el('p', 'muted', '没有匹配的分支'))
+  if ((dropdown || q) && !box.querySelector('details'))
+    box.append(el('p', 'muted', q ? '没有匹配的分支' : '暂无分支'))
 }
 function dropdown(e: MouseEvent) {
   if (popup) return close()

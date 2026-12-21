@@ -186,6 +186,7 @@ async function run() {
                 {
                   full: 'refs/remotes/origin/feature/test',
                   name: 'origin/feature/test',
+                  remoteName: 'origin',
                   oid: 'c',
                   remote: true,
                 },
@@ -389,12 +390,73 @@ async function run() {
     assert.match(await upper.innerText(), /正在比较/)
     await compare({ event: 'page', side: 0, path: 'src', commits: [] })
     assert.match(await upper.innerText(), /没有匹配/)
+    const pathField = upper.getByPlaceholder('路径：所有')
+    for (const [input, expected] of [
+      ['src\\git.ts', 'src/git.ts'],
+      ['///', ''],
+      ['/', ''],
+    ]) {
+      await pathField.fill(input)
+      await pathField.press('Enter')
+      assert.equal(await pathField.inputValue(), expected)
+      assert.equal((await log.evaluate(() => window.output)).path, expected)
+    }
     await log.getByTitle('关闭比较，返回分支图').click()
     assert.equal(await panes.count(), 0)
     assert.equal(await tree.isVisible(), true)
+    const state = (extra) =>
+      log.evaluate((extra) => {
+        const data = {
+          repos: ['test'],
+          index: 0,
+          current: 'main',
+          head: 'a',
+          refs: [],
+          commits: [],
+          recent: [],
+          conflicts: [],
+          branch: '',
+          token: 'other',
+          ...extra,
+        }
+        window.dispatchEvent(new MessageEvent('message', { data: { type: 'log', data } }))
+      }, extra)
+    await state({ head: '' })
+    await branchButton.click()
+    assert.equal(await log.locator('.branches .muted').innerText(), '暂无分支')
+    await log.locator('.branches input').fill('missing')
+    assert.equal(await log.locator('.branches .muted').innerText(), '没有匹配的分支')
+    await log.keyboard.press('Escape')
+    await state({ current: 'HEAD' })
+    assert.match(await tree.locator('[data-ref="HEAD"]').innerText(), /^◉\s+HEAD$/)
+    const nested = {
+      full: 'refs/remotes/team/origin/feature/x',
+      name: 'team/origin/feature/x',
+      remoteName: 'team/origin',
+      oid: 'x',
+      remote: true,
+    }
+    await state({ refs: [nested], op: 'merge' })
+    await branchButton.click()
+    assert.equal(await log.locator('.branches details details summary').innerText(), 'team/origin')
+    const nestedButton = log.locator('.branches [data-ref]')
+    assert.match(await nestedButton.innerText(), /↳\s+feature\/x$/)
+    await nestedButton.hover()
+    const enabled = log.locator('.menu button:enabled')
+    const readOnly = ['与 main 比较', '显示与工作树的差异']
+    assert.deepEqual(await enabled.allTextContents(), readOnly)
+    await log.keyboard.press('Escape')
+    const local = { full: 'refs/heads/topic', name: 'topic', oid: 'b', remote: false }
+    for (const extra of [{ conflicts: ['file'] }, { op: 'rebase' }, { locked: true }, {}]) {
+      await state({ refs: [local], ...extra })
+      await topic.click({ button: 'right' })
+      if (Object.keys(extra).length) assert.deepEqual(await enabled.allTextContents(), readOnly)
+      else assert.ok((await enabled.allTextContents()).includes('签出 topic'))
+      await log.keyboard.press('Escape')
+    }
     assert.deepEqual(errors, [])
     console.log(
-      '浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、分支树、菜单关闭、双栏比较与筛选、文本转义',
+      '浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、分支树、菜单关闭、双栏比较与路径筛选、冲突菜单、远端分组、空仓库与分离 HEAD、文本转义',
     )
   } finally {
     await browser.close()

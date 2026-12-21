@@ -1,4 +1,4 @@
-export type Ref = { full: string; name: string; oid: string; remote: boolean }
+export type Ref = { full: string; name: string; oid: string; remote: boolean; remoteName?: string }
 export type Commit = {
   id: string
   parents: string[]

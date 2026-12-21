@@ -38,7 +38,7 @@ export function comparisonView(key: string, refs: Ref[], leave: () => void) {
     author.setAttribute('aria-label', '用户')
     author.add(new Option('全部用户', ''))
     path.maxLength = 4096
-    path.title = '仓库相对路径，回车确认'
+    path.title = '仓库相对路径，支持 / 和反斜杠，按回车确认。输入 / 清除路径筛选。'
     const note = el('div', 'compare-note')
     note.append(
       el('span', '', '⚠ '),
@@ -121,7 +121,8 @@ export function comparisonView(key: string, refs: Ref[], leave: () => void) {
       list.replaceChildren(items)
     }
     function filterPath() {
-      const next = path.value.replace(/\/+$/, '')
+      const next = path.value.replaceAll('\\', '/').replace(/\/+$/, '')
+      path.value = next
       if (next === file) return
       file = next
       reload()
