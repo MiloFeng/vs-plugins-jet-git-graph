@@ -56,26 +56,116 @@ function position(box: HTMLElement, x: number, y: number) {
   box.style.left = Math.max(3, Math.min(x, innerWidth - box.offsetWidth - 4)) + 'px'
   box.style.top = Math.max(3, Math.min(y, innerHeight - box.offsetHeight - 4)) + 'px'
 }
-function actions(e: MouseEvent, ref?: Ref, c?: Commit) {
+let selection: string[] = []
+function highlight() {
+  for (const row of refs.querySelectorAll<HTMLButtonElement>('[data-ref]')) {
+    const selected = selection.length ? selection.includes(row.dataset.ref!) : s.branch === row.dataset.ref
+    row.classList.toggle('selected', selected)
+    row.setAttribute('aria-pressed', String(selected))
+  }
+}
+function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
   e.preventDefault()
   menu?.remove()
   menu = el('div', 'popup menu')
-  for (const op of ref ? branchOps : commitOps) {
-    menu.append(
-      button(caption(op, ref?.name ?? c!.id.slice(0, 9), s.current), () => {
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  if (pair) {
+    menu.classList.add('pair')
+    const [left, right] = selection
+    const names = selection.map((id) => s.refs.find((r) => r.full === id)!.name)
+    const heading = el('div', 'pair-label', names.join(' → '))
+    heading.title = left + ' → ' + right
+    menu.append(heading, el('hr'))
+    for (const [label, op] of [
+      ['比较分支', 'compare'],
+      ['显示文件差异', 'files'],
+    ]) {
+      menu.append(
+        button(
+          label,
+          () => {
+            close()
+            send('pair', { left, right, op })
+          },
+          '',
+          left + ' → ' + right,
+        ),
+      )
+    }
+  } else {
+    const current = ref && !ref.remote && ref.name === s.current
+    for (const op of ref ? branchOps : commitOps) {
+      if (ref && !ref.remote && (op === 'pullRebase' || op === 'pullMerge')) continue
+      const label =
+        c && op === 'working'
+          ? '与本地比较'
+          : c && op === 'create'
+            ? '新建分支…'
+            : caption(op, ref?.name ?? c!.id.slice(0, 9), s.current)
+      const item = button(label, () => {
         close()
         send(ref ? 'branch' : 'commit', { ref: ref?.full, id: c?.id, op })
-      }),
-    )
+      })
+      const disabled = ref
+        ? (current && ['switch', 'switchRebase', 'compare', 'merge', 'rebase'].includes(op)) ||
+          (op === 'deleteBranch' && (current || ref.remote)) ||
+          (!s.head && op === 'compare')
+        : (op === 'parent' && !c!.parents.length) ||
+          (op === 'child' && !s.commits.some((x) => x.parents.includes(c!.id))) ||
+          (op === 'undo' && (s.head !== c!.id || c!.parents.length !== 1)) ||
+          (['pick', 'revert'].includes(op) && c!.parents.length > 1)
+      if (
+        disabled ||
+        (c &&
+          ((op === 'drop' && c.parents.length !== 1) ||
+            (['undo', 'reword', 'fixup', 'squash', 'drop', 'interactive', 'push'].includes(op) &&
+              (s.current === 'HEAD' || s.op || s.conflicts.length))))
+      ) {
+        item.disabled = true
+        item.title = op === 'child' ? '当前已加载的记录中没有子提交' : '当前选择不支持此操作'
+      }
+      if (
+        [
+          'compare',
+          'rebase',
+          'worktree',
+          'pullRebase',
+          'deleteBranch',
+          'detach',
+          'reset',
+          'reword',
+          'tag',
+          'child',
+        ].includes(op) ||
+        (c && op === 'create')
+      )
+        menu.append(el('hr'))
+      menu.append(item)
+    }
   }
-  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
-  position(menu, popup ? rect.right : e.clientX, popup ? rect.top : e.clientY)
-  if (popup && menu.offsetLeft < rect.right && rect.left > menu.offsetWidth)
-    menu.style.left = rect.left - menu.offsetWidth + 'px'
+  const bounds = popup?.getBoundingClientRect()
+  position(menu, bounds?.right ?? (pair ? rect.right : e.clientX), bounds ? rect.top : e.clientY)
+  if (bounds && menu.offsetLeft < bounds.right && bounds.left > menu.offsetWidth)
+    menu.style.left = bounds.left - menu.offsetWidth + 'px'
+}
+function choose(e: MouseEvent, ref: Ref) {
+  if (e.metaKey || e.ctrlKey) {
+    selection = selection.includes(ref.full)
+      ? selection.filter((x) => x !== ref.full)
+      : [...selection.slice(-1), ref.full]
+    highlight()
+    if (selection.length === 2) actions(e, ref, undefined, true)
+    else send('filter', { ref: selection[0] ?? '' })
+  } else {
+    selection = [ref.full]
+    highlight()
+    send('filter', { ref: ref.full })
+  }
 }
 function match(name: string, q: string) {
   let i = -1
-  return [...q.toLowerCase()].every((c) => (i = name.toLowerCase().indexOf(c, i + 1)) !== -1)
+  const text = name.toLowerCase()
+  return [...q.toLowerCase()].every((c) => (i = text.indexOf(c, i + 1)) !== -1)
 }
 function branches(box: HTMLElement, q: string, dropdown = false) {
   box.replaceChildren()
@@ -84,7 +174,11 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
       ['', '◎  全部'],
       ['HEAD', '◉  HEAD · ' + s.current],
     ]) {
-      const b = button(text, () => send('filter', { ref }), s.branch === ref ? 'selected' : '')
+      const b = button(text, () => {
+        selection = []
+        send('filter', { ref })
+      })
+      b.dataset.ref = ref
       const current = s.refs.find((r) => !r.remote && r.name === s.current)
       if (ref && current) b.oncontextmenu = (e) => actions(e, current)
       box.append(b)
@@ -96,19 +190,46 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
     const section = el('details')
     section.open = true
     section.append(el('summary', '', group + '  ' + visible.length))
+    const remotes = new Map<string, HTMLElement>()
     for (const r of visible) {
+      let parent: HTMLElement = section
+      if (r.remote && dropdown) {
+        const remote = r.name.split('/')[0]
+        if (!remotes.has(remote)) {
+          const folder = el('details')
+          folder.open = true
+          folder.append(el('summary', '', remote))
+          remotes.set(remote, folder)
+          section.append(folder)
+        }
+        parent = remotes.get(remote)!
+      }
       const b = button(
-        (r.remote ? '↳  ' : r.name === s.current ? '◆  ' : '⑂  ') + r.name,
-        (e) => (dropdown ? actions(e, r) : send('filter', { ref: r.full })),
-        !dropdown && s.branch === r.full ? 'selected' : '',
+        (r.remote ? '↳  ' : r.name === s.current ? '◆  ' : '⑂  ') +
+          (r.remote && dropdown ? r.name.slice(r.name.indexOf('/') + 1) : r.name),
+        (e) => (dropdown ? actions(e, r) : choose(e, r)),
+        '',
         r.full,
       )
-      b.oncontextmenu = (e) => actions(e, r)
-      if (dropdown) b.onmouseenter = (e) => actions(e, r)
-      section.append(b)
+      b.dataset.ref = r.full
+      b.oncontextmenu = (e) =>
+        actions(e, r, undefined, !dropdown && selection.length === 2 && selection.includes(r.full))
+      if (dropdown) {
+        b.prepend(el('span', 'arrow', '›'))
+        b.onmouseenter = (e) => actions(e, r)
+        b.onkeydown = (e) => {
+          if (e.key === 'ArrowRight') {
+            b.click()
+            menu?.querySelector<HTMLButtonElement>('button:enabled')?.focus()
+          }
+        }
+      }
+      parent.append(b)
     }
     box.append(section)
   }
+  if (!dropdown) highlight()
+  if (q && !box.querySelector('details')) box.append(el('p', 'muted', '没有匹配的分支'))
 }
 function dropdown(e: MouseEvent) {
   close()
@@ -119,18 +240,18 @@ function dropdown(e: MouseEvent) {
     list = el('div', 'scroll')
   tools.append(
     field,
-    button('↓ Fetch', () => {
-      close()
-      send('fetch')
+    button(s.busy ? '获取中…' : '↓ Fetch', () => {
+      if (!s.busy) send('fetch')
     }),
   )
+  list.onscroll = () => menu?.remove()
   popup.append(tools, list)
   field.oninput = () => {
     menu?.remove()
     branches(list, field.value, true)
   }
   branches(list, '', true)
-  position(popup, rect.right - 320, rect.bottom)
+  position(popup, Math.max(4, Math.min(rect.right - 320, innerWidth - 645)), rect.bottom)
   field.focus()
 }
 function renderHeader() {
@@ -291,6 +412,8 @@ window.addEventListener('message', ({ data: m }) => {
   }
   if (m.type === 'busy') {
     s.busy = true
+    const fetch = popup?.querySelector('button')
+    if (fetch) fetch.textContent = '获取中…'
     renderHeader()
     return
   }
@@ -305,14 +428,20 @@ window.addEventListener('message', ({ data: m }) => {
     !d.refs.every((r: Ref) => typeof r?.name === 'string')
   )
     return
-  close()
+  const keepPair = menu?.classList.contains('pair') && selection.length === 2
+  const open = popup?.querySelector('input')
   const old = s
+  const changedRepo = old?.repos[old.index] !== d.repos[d.index]
+  const validSelection = selection.every((id) => d.refs.some((r: Ref) => r.full === id))
+  if (changedRepo || !keepPair || !validSelection) close()
   s = m.data
-  if (old?.index !== s.index || old.branch !== s.branch) {
+  if (changedRepo || old.branch !== s.branch) {
     chosen = ''
     log.scrollTop = 0
   }
-  if (old?.index !== s.index) search.value = query.value = author.value = ''
+  if (changedRepo || !validSelection) selection = []
+  if (!selection.length && s.refs.some((r) => r.full === s.branch)) selection = [s.branch]
+  if (changedRepo) search.value = query.value = author.value = ''
   if (!app.contains(header)) app.replaceChildren(header, columns)
   renderHeader()
   branches(refs, search.value)
@@ -326,11 +455,29 @@ window.addEventListener('message', ({ data: m }) => {
     filters.append(
       button(
         (s.refs.find((r) => r.full === s.branch)?.name ?? s.branch) + '  ×',
-        () => send('filter', { ref: '' }),
+        () => {
+          selection = []
+          send('filter', { ref: '' })
+        },
         'tag',
       ),
     )
   filters.append(author, el('small', 'muted', s.commits.length + ' 条'))
+  const focus = m.focusId && s.commits.find((c) => c.id === m.focusId)
+  if (focus) {
+    query.value = author.value = ''
+    chosen = focus.id
+  }
   rows()
+  if (focus) log.querySelector('.selected')?.scrollIntoView({ block: 'center' })
+  if (m.openBranches || (open && !changedRepo)) {
+    header.querySelector<HTMLButtonElement>('.branch')?.click()
+    const field = popup?.querySelector('input')
+    if (field && open && !changedRepo) {
+      field.value = open.value
+      field.dispatchEvent(new Event('input'))
+    }
+    send('branchesOpened')
+  }
 })
 send('ready')

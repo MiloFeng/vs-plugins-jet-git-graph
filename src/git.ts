@@ -56,11 +56,21 @@ function decode(b: Buffer) {
 function splitZ(s: string) {
   return s.split('\0').slice(0, -1)
 }
+function changedFiles(changes: string) {
+  const rows = splitZ(changes),
+    files: FileChange[] = []
+  for (let i = 0; i < rows.length;) {
+    const status = rows[i++][0],
+      old = rows[i++]
+    files.push({ status, old, path: status === 'R' || status === 'C' ? rows[i++] : old })
+  }
+  return files
+}
 type PickPlan = { head: string; commit: string; empty: boolean }
 export class Repo {
   private busy = false
   private readonly lifetime = new AbortController()
-  private readonly executable: string
+  readonly executable: string
   constructor(
     readonly root: string,
     gitPath?: string,
@@ -267,7 +277,13 @@ export class Repo {
         ['for-each-ref', '--contains=' + id, '--format=%(refname:short)', 'refs/heads', 'refs/remotes'],
         signal,
       ),
-      this.git(
+      this.commitFiles(id, c.parents[0], signal),
+    ])
+    return { id, body, files: changes, branches: refs.trim().split('\n').filter(Boolean) }
+  }
+  async commitFiles(id: string, parent?: string, signal?: AbortSignal) {
+    return changedFiles(
+      await this.git(
         [
           'diff-tree',
           '--root',
@@ -276,25 +292,117 @@ export class Repo {
           '-M',
           '--name-status',
           '-z',
-          ...(c.parents.length ? [hash(c.parents[0])] : []),
-          id,
+          ...(parent ? [hash(parent)] : []),
+          hash(id),
           '--',
         ],
         signal,
       ),
-    ])
-    const rows = splitZ(changes),
-      files: FileChange[] = []
-    for (let i = 0; i < rows.length;) {
-      const status = rows[i++][0],
-        old = rows[i++]
-      files.push({ status, old, path: status === 'R' ? rows[i++] : old })
-    }
-    return { id, body, files, branches: refs.trim().split('\n').filter(Boolean) }
+    )
   }
   async content(id: string, name: string, signal?: AbortSignal) {
     safePath(this.root, name)
     return decode(await this.raw(['cat-file', 'blob', hash(id) + ':' + name], signal, [], 2_000_000))
+  }
+  async differences(left: string, right?: string, signal?: AbortSignal) {
+    const changes = await this.git(
+      [
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--name-status',
+        '-z',
+        '-M',
+        hash(left),
+        ...(right ? [hash(right)] : []),
+        '--',
+      ],
+      signal,
+    )
+    return changedFiles(changes)
+  }
+  async uniqueCommits(left: string, right: string, signal?: AbortSignal) {
+    const data = await this.git(
+      [
+        'log',
+        '--no-show-signature',
+        '--left-right',
+        '-z',
+        '--format=%m%x00%H%x00%s',
+        hash(left) + '...' + hash(right),
+        '--',
+      ],
+      signal,
+    )
+    const fields = splitZ(data)
+    const commits = []
+    for (let i = 0; i < fields.length; i += 3)
+      commits.push({ left: fields[i] === '<', id: hash(fields[i + 1]), title: fields[i + 2] })
+    return commits
+  }
+  async workingContent(name: string) {
+    const { bytes } = await snapshot(this.root, name)
+    if (bytes.length > 2_000_000) throw Error('文件过大，单侧 Diff 上限为 2 MB')
+    return decode(bytes)
+  }
+  async tree(id: string) {
+    return splitZ(await this.git(['ls-tree', '-r', '--name-only', '-z', hash(id), '--']))
+  }
+  async patch(id: string, parent?: string) {
+    return this.raw([
+      'diff-tree',
+      '--no-commit-id',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+      '--binary',
+      '--root',
+      '-r',
+      '-p',
+      ...(parent ? [hash(parent)] : []),
+      hash(id),
+      '--',
+    ])
+  }
+  async upstream(current: string) {
+    const value = (
+      await this.git([
+        'for-each-ref',
+        '--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)',
+        'refs/heads/' + current,
+      ])
+    )
+      .split('\n')
+      .find((row) => row.startsWith('refs/heads/' + current + '\0'))
+    const [, remote, branch] = value?.split('\0') ?? []
+    if (
+      !remote ||
+      remote.startsWith('-') ||
+      remote === '.' ||
+      !branch?.startsWith('refs/heads/') ||
+      !(await this.git(['remote'])).split('\n').includes(remote)
+    )
+      throw Error('请先为当前分支配置远程上游')
+    return remote + '\0' + branch
+  }
+  async indexTree() {
+    const tree = hash((await this.git(['write-tree'])).trim())
+    if (tree === (await this.git(['rev-parse', 'HEAD^{tree}'])).trim()) throw Error('请先暂存要合入的改动')
+    return tree
+  }
+  async requireClean() {
+    if (await this.git(['status', '--porcelain', '-uno'])) throw Error('请先提交或储藏工作树和暂存区的改动')
+  }
+  async checkHistory(s: Overview, id: string) {
+    if (s.current === 'HEAD' || !s.head || s.op || s.conflicts.length) throw Error('请切换到正常的本地分支')
+    const range = hash(id) + '..' + hash(s.head)
+    if ((await this.git(['merge-base', id, s.head], undefined, [1])).trim() !== id)
+      throw Error('所选提交不属于当前分支')
+    if (
+      (await this.git(['rev-list', '--merges', '-1', range, '--'])).trim() ||
+      (await this.git(['show', '-s', '--format=%P', id, '--'])).trim().includes(' ')
+    )
+      throw Error('所选范围包含合并提交，请手动处理')
   }
   async fetch(auto: boolean) {
     return this.exclusive(async () => {
@@ -320,10 +428,21 @@ export class Repo {
     if (checked.trimEnd() !== value) throw Error('分支名无效')
     return value
   }
+  private async checkout(ref: Ref) {
+    if (!ref.remote) return this.git(['switch', '--no-guess', '--', ref.name])
+    return this.git([
+      'switch',
+      '--track',
+      '-c',
+      await this.name(ref.name.slice(ref.name.indexOf('/') + 1)),
+      '--',
+      ref.full,
+    ])
+  }
   async change(s: Overview, op: Operation, target: Ref | string, value = '') {
     return this.exclusive(async () => {
       const now = await this.overview()
-      if (now.op || now.conflicts.length || now.head !== s.head || now.current !== s.current)
+      if (now.op || now.locked || now.conflicts.length || now.head !== s.head || now.current !== s.current)
         throw Error('仓库状态已变化或有未完成操作，请刷新')
       const ref =
         typeof target === 'string'
@@ -333,17 +452,81 @@ export class Repo {
       const id = hash(typeof target === 'string' ? target : target.oid)
       if (ref) await this.name(ref.name)
       switch (op) {
+        case 'tag':
+          if (!value || value.startsWith('-') || value.includes('\0')) throw Error('标记名无效')
+          await this.git(['check-ref-format', 'refs/tags/' + value])
+          return this.git(['tag', '--', value, id])
+        case 'detach':
+          return this.git(['switch', '--detach', '--', id])
+        case 'deleteBranch':
+          if (!ref || ref.remote || ref.name === now.current) throw Error('只能删除非当前本地分支')
+          if ((await this.git(['merge-base', id, hash(now.head)], undefined, [1])).trim() !== id)
+            throw Error('分支尚未合入当前分支')
+          return this.git(['branch', '-d', '--', ref.name])
+        case 'worktree':
+          if (!path.isAbsolute(value)) throw Error('请选择工作树目录')
+          return this.git(['worktree', 'add', '--detach', '--', value, id])
+        case 'pullRebase':
+        case 'pullMerge': {
+          if (!ref?.remote) throw Error('请选择远程分支')
+          const remote = ref.name.split('/')[0]
+          if (remote.startsWith('-') || !(await this.git(['remote'])).split('\n').includes(remote))
+            throw Error('远端不存在')
+          return this.git([
+            'pull',
+            op === 'pullRebase' ? '--rebase' : '--no-rebase',
+            '--no-edit',
+            '--',
+            remote,
+            'refs/heads/' + ref.name.slice(remote.length + 1),
+          ])
+        }
+        case 'undo':
+        case 'reword':
+        case 'drop':
+        case 'fixup':
+        case 'squash':
+        case 'push': {
+          await this.checkHistory(now, id)
+          if (op === 'push') {
+            const destination = await this.upstream(now.current)
+            if (destination !== value) throw Error('上游已变化，请重新选择')
+            const [remote, branch] = destination.split('\0')
+            return this.git([
+              'push',
+              '--no-force',
+              '--recurse-submodules=no',
+              '--no-follow-tags',
+              '--',
+              remote,
+              id + ':' + branch,
+            ])
+          }
+          if (op === 'fixup' || op === 'squash') {
+            if (!value || value !== (await this.indexTree())) throw Error('暂存内容已变化，请重新确认')
+            return this.git(['commit', '--no-edit', '--' + op + '=' + id])
+          }
+          await this.requireClean()
+          if (op === 'reword') {
+            if (now.head !== id || !value.trim()) throw Error('只能直接编辑最新提交，消息不能为空')
+            return this.git(['commit', '--amend', '--only', '-m', value])
+          }
+          const parent = hash((await this.git(['rev-parse', '--verify', id + '^'])).trim())
+          if (op === 'undo') {
+            if (now.head !== id) throw Error('只能撤消最新提交')
+            return this.git(['reset', '--soft', parent, '--'])
+          }
+          return this.git(['-c', 'rebase.updateRefs=false', 'rebase', '--onto', parent, id])
+        }
+        case 'switchRebase':
+          if (!ref || !s.head || (!ref.remote && ref.name === s.current)) throw Error('请选择其他分支')
+          await this.requireClean()
+          await this.checkout(ref)
+          if ((await this.overview()).head !== id) throw Error('签出后分支已变化，已停止变基')
+          return this.git(['rebase', '--', hash(s.head)])
         case 'switch':
           if (!ref) throw Error('请选择分支')
-          if (!ref.remote) return this.git(['switch', '--no-guess', '--', ref.name])
-          return this.git([
-            'switch',
-            '--track',
-            '-c',
-            await this.name(ref.name.slice(ref.name.indexOf('/') + 1)),
-            '--',
-            ref.full,
-          ])
+          return this.checkout(ref)
         case 'create':
           return this.git(['switch', '-c', await this.name(value), '--', id])
         case 'merge':

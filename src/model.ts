@@ -8,25 +8,80 @@ export type Commit = {
   title: string
 }
 export type FileChange = { status: string; path: string; old: string }
-export const branchOps = ['switch', 'create', 'rebase', 'merge'] as const
-export const commitOps = ['pick', 'copy', 'create', 'reset', 'revert'] as const
+export const branchOps = [
+  'switch',
+  'create',
+  'switchRebase',
+  'compare',
+  'working',
+  'rebase',
+  'merge',
+  'worktree',
+  'pullRebase',
+  'pullMerge',
+  'deleteBranch',
+] as const
+export const commitOps = [
+  'copy',
+  'context',
+  'patch',
+  'pick',
+  'detach',
+  'browse',
+  'working',
+  'reset',
+  'revert',
+  'undo',
+  'reword',
+  'fixup',
+  'squash',
+  'drop',
+  'interactive',
+  'push',
+  'create',
+  'tag',
+  'child',
+  'parent',
+] as const
 export type Operation = (typeof branchOps)[number] | (typeof commitOps)[number]
 export function caption(op: Operation, target: string, current: string) {
   return {
     switch: '签出 ' + target,
     create: '从 ' + target + ' 新建分支…',
+    switchRebase: '签出并变基到 ' + current,
+    compare: '与 ' + current + ' 比较',
+    working: '显示与工作树的差异',
     rebase: '将 ' + current + ' 变基到 ' + target,
-    merge: '将 ' + target + ' 合并到 ' + current,
-    pick: '优选 (Cherry-Pick) ' + target,
+    merge: '将 ' + target + ' 合并到 ' + current + ' 中',
+    worktree: '从 ' + target + ' 新建工作树…',
+    pullRebase: '使用“变基”拉入 ' + current,
+    pullMerge: '使用“合并”拉入 ' + current,
+    deleteBranch: '删除分支…',
     copy: '复制修订号',
-    reset: '将 ' + current + ' 重置到此处…',
-    revert: '还原提交 (Revert) ' + target,
+    context: '复制智能体上下文',
+    patch: '创建补丁…',
+    pick: '优选 (Cherry-Pick)',
+    detach: '签出修订',
+    browse: '在修订版中显示仓库',
+    reset: '将当前分支重置到此处…',
+    revert: '还原提交',
+    undo: '撤消提交…',
+    reword: '编辑提交消息…',
+    fixup: 'Fixup…',
+    squash: '压缩到…',
+    drop: '删除提交',
+    interactive: '从这里进行交互式变基…',
+    push: '推送此前所有提交…',
+    tag: '新建标记…',
+    child: '转到子提交',
+    parent: '转到父提交',
   }[op]
 }
 export type Overview = {
   refs: Ref[]
   head: string
   current: string
+  locked: boolean
   op: string
   conflicts: string[]
   recent: string[]

@@ -380,3 +380,32 @@ p {
     display: none;
   }
 }
+
+.branches .arrow {
+  float: right;
+  padding: 0 4px;
+  font-size: 1.2em;
+  line-height: 1;
+}
+.menu hr {
+  border: none;
+  border-top: 1px solid var(--vscode-menu-separatorBackground, var(--border));
+  margin: 4px;
+}
+.menu button {
+  height: auto;
+  min-height: 25px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.menu button:disabled {
+  background: transparent;
+  color: var(--dim);
+}
+.pair-label {
+  padding: 3px 7px;
+  max-width: min(320px, 80vw);
+  color: var(--dim);
+  font-size: 0.92em;
+  overflow-wrap: anywhere;
+}

@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 1.1.0
+
+- **EN** — Shared searchable branch picker with Fetch and per-remote groups. Compare two branches with Cmd/Ctrl, inspect working tree changes, and access grouped revision, history, and navigation actions.
+- **中文** — 状态栏和面板共用分支搜索、Fetch 和按远端分组的菜单。新增 ⌘ / Ctrl 双分支比较、工作树差异，以及分组的提交右键操作和父子提交导航。
+
 ## 1.0.0
 
 ### English

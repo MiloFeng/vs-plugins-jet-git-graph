@@ -449,3 +449,136 @@ for (const missing of ['left', 'right']) {
     assert.equal((await fs.stat(path.join(root, 'a.js'))).size, 0)
   })
 }
+
+test('双向独有提交、重命名、增删、工作树只读比较及补丁', async (t) => {
+  const { r, g, root, id, commit, write } = await fixture(t)
+  await g('switch', '-c', 'left')
+  const left = await commit('left', 'left.txt')
+  await g('switch', 'main')
+  await g('mv', 'a.js', 'a 2.js')
+  const right = await commit('right', 'right.txt')
+  const items = await r.uniqueCommits(left, right)
+  assert.deepEqual(items.find((c) => c.left)?.id, left)
+  assert.deepEqual(items.find((c) => !c.left)?.id, right)
+  assert.deepEqual(await r.uniqueCommits(left, left), [])
+  assert.deepEqual(
+    (await r.differences(left, right)).map((f) => [f.status, f.old, f.path]),
+    [
+      ['R', 'a.js', 'a 2.js'],
+      ['D', 'left.txt', 'left.txt'],
+      ['A', 'right.txt', 'right.txt'],
+    ],
+  )
+  await write('working', 'right.txt')
+  assert.equal((await r.differences(right))[0].status, 'M')
+  assert.equal(await r.workingContent('right.txt'), 'working')
+  assert.equal(await r.content(right, 'right.txt'), 'right')
+  await assert.rejects(r.differences('HEAD', left))
+  await assert.rejects(r.workingContent('../secret'))
+  assert.ok((await r.tree(right)).includes('right.txt'))
+  assert.match((await r.patch(right)).toString(), /right.txt/)
+  assert.match((await r.patch(id)).toString(), /a.js/)
+  assert.equal((await r.overview()).head, right)
+  if (process.platform !== 'win32') {
+    await fs.symlink(path.join(root, 'right.txt'), path.join(root, 'link'))
+    await assert.rejects(r.workingContent('link'))
+  }
+})
+
+test('标记、编辑、删除中间提交、撤消以及过期快照保护', async (t) => {
+  const { r, g, commit, id } = await fixture(t)
+  const first = await commit('first', 'first')
+  const second = await commit('second', 'second')
+  const s = await r.overview()
+  await assert.rejects(r.change(s, 'tag', id, '-d'))
+  await r.change(s, 'tag', id, 'v1')
+  assert.equal((await g('rev-parse', 'v1')).trim(), id)
+  await r.change(s, 'reword', second, 'changed')
+  assert.equal((await g('log', '-1', '--format=%s')).trim(), 'changed')
+  await assert.rejects(r.change(s, 'drop', first))
+  await r.change(await r.overview(), 'drop', first)
+  const now = await r.overview()
+  assert.deepEqual(await r.tree(now.head), ['a.js', 'second'])
+  await r.change(now, 'undo', now.head)
+  assert.equal((await r.overview()).head, id)
+  assert.equal((await g('diff', '--cached', '--name-only')).trim(), 'second')
+})
+
+for (const op of ['squash', 'fixup'])
+  test(op + ' 暂存内容确认后变化应中止', async (t) => {
+    const { r, g, id, write } = await fixture(t)
+    const s = await r.overview()
+    await assert.rejects(r.indexTree())
+    await write('first')
+    await g('add', 'a.js')
+    const tree = await r.indexTree()
+    await write('second')
+    await g('add', 'a.js')
+    await assert.rejects(r.change(s, op, id, tree), /暂存/)
+    await r.change(s, op, id, await r.indexTree())
+    assert.ok((await g('log', '-1', '--format=%s')).startsWith(op + '!'))
+  })
+
+test('签出后变基、仅删除已合并本地分支、分离签出与新工作树', async (t) => {
+  const { r, g, id, commit, root } = await fixture(t)
+  await g('branch', 'topic')
+  const head = await commit('main')
+  let s = await r.overview()
+  await r.change(
+    s,
+    'switchRebase',
+    s.refs.find((x) => x.name === 'topic'),
+  )
+  s = await r.overview()
+  assert.equal(s.current, 'topic')
+  assert.equal(s.head, head)
+  await assert.rejects(
+    r.change(
+      s,
+      'deleteBranch',
+      s.refs.find((x) => x.name === 'topic'),
+    ),
+  )
+  await r.change(
+    s,
+    'deleteBranch',
+    s.refs.find((x) => x.name === 'main'),
+  )
+  await r.change(
+    await r.overview(),
+    'worktree',
+    s.refs.find((x) => x.name === 'topic'),
+    path.join(root, 'other'),
+  )
+  assert.equal(await fs.readFile(path.join(root, 'other', 'a.js'), 'utf8'), 'main')
+  await r.change(await r.overview(), 'detach', id)
+  assert.equal((await r.overview()).current, 'HEAD')
+})
+
+for (const mode of ['pullMerge', 'pullRebase'])
+  test(mode + ' 仅向所选本地测试远端拉取，并推送到已确认的上游', async (t) => {
+    const { r, g, root, commit } = await fixture(t)
+    const bare = path.join(root, 'remote.git')
+    await g('init', '--bare', bare)
+    await g('remote', 'add', 'origin', bare)
+    await g('push', '-u', 'origin', 'main')
+    await g('switch', '-c', 'incoming')
+    const incoming = await commit('incoming')
+    await g('push', 'origin', 'incoming')
+    await g('switch', 'main')
+    const s = await r.overview()
+    await r.change(
+      s,
+      mode,
+      s.refs.find((x) => x.name === 'origin/incoming'),
+    )
+    assert.equal((await r.overview()).head, incoming)
+    const next = await commit('next')
+    await commit('later')
+    const newer = await r.overview()
+    const dest = await r.upstream('main')
+    assert.equal(dest, 'origin\0refs/heads/main')
+    await assert.rejects(r.change(newer, 'push', next, 'other'), /上游/)
+    await r.change(newer, 'push', next, dest)
+    assert.equal((await g('rev-parse', 'refs/remotes/origin/main')).trim(), next)
+  })

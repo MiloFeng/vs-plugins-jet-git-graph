@@ -160,6 +160,7 @@ async function run() {
     log.setDefaultTimeout(3000)
     await log.setContent('<main></main>')
     await log.evaluate(() => (window.acquireVsCodeApi = () => ({ postMessage: (m) => (window.output = m) })))
+    await log.addStyleTag({ path: 'media/ui.css' })
     await log.addScriptTag({ path: 'out/log.js' })
     await log.evaluate(() => {
       for (const data of [null, {}, false, { type: 'log', data: {} }, { type: 'empty' }])
@@ -179,7 +180,16 @@ async function run() {
               index: 0,
               current: 'main',
               head: 'a',
-              refs: [{ full: 'refs/heads/main', name: 'main', oid: 'a', remote: false }],
+              refs: [
+                { full: 'refs/heads/main', name: 'main', oid: 'a', remote: false },
+                { full: 'refs/heads/topic', name: 'topic', oid: 'b', remote: false },
+                {
+                  full: 'refs/remotes/origin/feature/test',
+                  name: 'origin/feature/test',
+                  oid: 'c',
+                  remote: true,
+                },
+              ],
               commits: [{ id: 'a', title, author: title, parents: [], date: '2026-01-01' }],
               recent: ['main'],
               token: 'test',
@@ -201,16 +211,42 @@ async function run() {
     assert.equal(await log.locator('img').count(), 0)
     assert.ok((await log.locator('.row').innerText()).includes(unsafe))
     await log.locator('.row').click({ button: 'right' })
+    assert.equal(await log.locator('.menu button').count(), 20)
+    assert.equal(await log.locator('.menu').getByText('转到父提交').isDisabled(), true)
     await log.locator('.menu').getByText('复制修订号').click()
     assert.equal((await log.evaluate(() => window.output)).op, 'copy')
     await log.locator('.branch').click()
-    await log.locator('.popup input').fill('mn')
+    await log.locator('.popup input').fill('ftst')
     await log.locator('.popup details button').first().hover()
     await log
       .locator('.menu')
-      .getByText(/变基到/)
+      .getByText(/将 main 变基到 origin/)
       .click()
     assert.equal((await log.evaluate(() => window.output)).op, 'rebase')
+    assert.equal((await log.evaluate(() => window.output)).ref, 'refs/remotes/origin/feature/test')
+    const topic = log.locator('[data-ref="refs/heads/topic"]')
+    const other = log.locator('[data-ref="refs/remotes/origin/feature/test"]')
+    await topic.click()
+    await other.click({ modifiers: ['Meta'] })
+    await log.locator('.menu').getByText('比较分支').click()
+    assert.deepEqual(await log.evaluate(() => window.output), {
+      type: 'pair',
+      op: 'compare',
+      token: 'test',
+      left: 'refs/heads/topic',
+      right: 'refs/remotes/origin/feature/test',
+    })
+    await topic.click({ button: 'right' })
+    await log.locator('.menu').getByText('显示文件差异').click()
+    assert.equal((await log.evaluate(() => window.output)).op, 'files')
+    await other.dispatchEvent('click', { ctrlKey: true })
+    await topic.click({ button: 'right' })
+    await log.locator('.menu').getByText('显示与工作树的差异').click()
+    assert.equal((await log.evaluate(() => window.output)).op, 'working')
+    await other.dispatchEvent('click', { ctrlKey: true })
+    assert.equal(await log.locator('.menu button').count(), 2)
+    await log.keyboard.press('Escape')
+    assert.equal(await log.locator('.menu').count(), 0)
     assert.deepEqual(errors, [])
     console.log('浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、菜单与文本转义')
   } finally {
