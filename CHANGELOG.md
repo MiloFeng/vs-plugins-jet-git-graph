@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## 1.2.1
+
+- **EN** — Selecting two branches now highlights them without opening a menu. Right-click either selected branch to compare commits or files.
+- **中文** — 双选分支后仅高亮。右键点击任一已选分支可比较提交或查看文件差异。
+
 ## 1.2.0
 
 - **EN** — The left branch tree now shows only Local and Remote groups without counts. Compare branches in two stacked panes with independent filters, changed files and commit details. Click outside a context menu or leave the panel to dismiss it.

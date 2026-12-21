@@ -3,7 +3,7 @@
   "displayName": "JetGit Graph",
   "description": "Visual Git branch graph, targeted branch operations, editable 3-way conflict merge editor, and configurable AutoFetch in the VS Code bottom panel. | 在底部面板提供 Git 分支图、定向分支操作、可编辑三栏冲突合并与可配置自动 Fetch。",
   "publisher": "MiloFeng",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "license": "MIT",
   "engines": {

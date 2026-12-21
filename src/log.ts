@@ -158,8 +158,7 @@ function choose(e: MouseEvent, ref: Ref) {
       ? selection.filter((x) => x !== ref.full)
       : [...selection.slice(-1), ref.full]
     highlight()
-    if (selection.length === 2) actions(e, ref, undefined, true)
-    else send('filter', { ref: selection[0] ?? '' })
+    if (selection.length < 2) send('filter', { ref: selection[0] ?? '' })
   } else {
     selection = [ref.full]
     highlight()
