@@ -1,0 +1,176 @@
+export type Ref = { full: string; name: string; oid: string; remote: boolean }
+export type Commit = {
+  id: string
+  parents: string[]
+  author: string
+  email: string
+  date: string
+  title: string
+}
+export type FileChange = { status: string; path: string; old: string }
+export const branchOps = ['switch', 'create', 'rebase', 'merge'] as const
+export const commitOps = ['pick', 'copy', 'create', 'reset', 'revert'] as const
+export type Operation = (typeof branchOps)[number] | (typeof commitOps)[number]
+export function caption(op: Operation, target: string, current: string) {
+  return {
+    switch: '签出 ' + target,
+    create: '从 ' + target + ' 新建分支…',
+    rebase: '将 ' + current + ' 变基到 ' + target,
+    merge: '将 ' + target + ' 合并到 ' + current,
+    pick: '优选 (Cherry-Pick) ' + target,
+    copy: '复制修订号',
+    reset: '将 ' + current + ' 重置到此处…',
+    revert: '还原提交 (Revert) ' + target,
+  }[op]
+}
+export type Overview = {
+  refs: Ref[]
+  head: string
+  current: string
+  op: string
+  conflicts: string[]
+  recent: string[]
+}
+export type LogData = Overview & {
+  repos: string[]
+  index: number
+  auto: string
+  busy: boolean
+  branch: string
+  commits: Commit[]
+  more: boolean
+  token: string
+}
+export type Details = { id: string; body: string; files: FileChange[]; branches: string[] }
+
+export function groups(s: Overview): [string, Ref[]][] {
+  const local = s.refs.filter((r) => !r.remote)
+  return [
+    ['最近', s.recent.flatMap((name) => local.filter((r) => r.name === name))],
+    ['本地', local],
+    ['远程', s.refs.filter((r) => r.remote)],
+  ]
+}
+
+// Pending parent ids occupy stable lanes until that commit is reached.
+export function graph(commits: Commit[]) {
+  let lanes: string[] = []
+  return commits.map((c) => {
+    let col = lanes.indexOf(c.id)
+    if (col < 0) {
+      col = lanes.length
+      lanes.push(c.id)
+    }
+    const before = lanes.slice()
+    lanes.splice(col, 1)
+    c.parents.forEach((p, i) => {
+      if (!lanes.includes(p)) lanes.splice(col + i, 0, p)
+    })
+    const edges = before.flatMap((v, i) =>
+      i === col ? c.parents.map((p) => [i, lanes.indexOf(p)]) : [[i, lanes.indexOf(v)]],
+    )
+    return { col, edges, width: Math.max(before.length, lanes.length) }
+  })
+}
+
+export type Edit = { from: number; to: number; start: number; end: number }
+export type Block = {
+  from: number
+  to: number
+  left: Edit
+  right: Edit
+  kind: 'both' | 'left' | 'right' | 'same'
+}
+export function edits(diff: string): Edit[] {
+  const chunks: Edit[] = []
+  for (const m of diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const a = Number(m[2] ?? 1),
+      b = Number(m[4] ?? 1)
+    const from = Number(m[1]) - Number(a > 0),
+      start = Number(m[3]) - Number(b > 0)
+    chunks.push({ from, to: from + a, start, end: start + b })
+  }
+  return chunks
+}
+export function lines(s: string) {
+  return s.match(/[^\n]*\n|[^\n]+$/g) ?? []
+}
+export function blocks(a: Edit[], b: Edit[], left: string, right: string) {
+  const changes = [...a.map((e) => ({ ...e, side: 0 })), ...b.map((e) => ({ ...e, side: 1 }))].sort(
+    (x, y) => x.from - y.from || x.to - y.to,
+  )
+  const result: Block[] = [],
+    delta = [0, 0],
+    l = lines(left),
+    r = lines(right)
+  for (let i = 0; i < changes.length;) {
+    const from = changes[i].from
+    let to = changes[i].to
+    const starts = delta.map((n) => from + n),
+      changed = [false, false]
+    do {
+      const e = changes[i++]
+      to = Math.max(to, e.to)
+      delta[e.side] += e.end - e.start - (e.to - e.from)
+      changed[e.side] = true
+    } while (i < changes.length && changes[i].from <= to)
+    const range = (s: number) => ({ from, to, start: starts[s], end: to + delta[s] })
+    const x = range(0),
+      y = range(1)
+    const same = l.slice(x.start, x.end).join('') === r.slice(y.start, y.end).join('')
+    result.push({
+      from,
+      to,
+      left: x,
+      right: y,
+      kind: same ? 'same' : changed[0] && changed[1] ? 'both' : changed[0] ? 'left' : 'right',
+    })
+  }
+  return result
+}
+export type MergeData = {
+  hasLeft?: boolean
+  hasRight?: boolean
+  base: string
+  left: string
+  right: string
+  blocks: Block[]
+  path: string
+  rebase: boolean
+  nonce: string
+}
+
+export function isMergeData(value: unknown): value is MergeData {
+  if (!value || typeof value !== 'object') return false
+  const d = value as Partial<MergeData>
+  if (
+    typeof d.path !== 'string' ||
+    !d.path ||
+    typeof d.nonce !== 'string' ||
+    !d.nonce ||
+    typeof d.base !== 'string' ||
+    typeof d.left !== 'string' ||
+    typeof d.right !== 'string' ||
+    [d.rebase, d.hasLeft, d.hasRight].some((v) => v !== undefined && typeof v !== 'boolean') ||
+    !Array.isArray(d.blocks) ||
+    d.blocks.length > 3000
+  )
+    return false
+  const valid = (start: number, end: number, limit: number) =>
+    Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && start <= end && end <= limit
+  const count = (s: string) => lines(s).length
+  const base = count(d.base),
+    left = count(d.left),
+    right = count(d.right)
+  return d.blocks.every(
+    (b, i, all) =>
+      b &&
+      b.left &&
+      b.right &&
+      ['both', 'left', 'right', 'same'].includes(b.kind) &&
+      valid(b.from, b.to, base) &&
+      (!i || all[i - 1].to <= b.from) &&
+      valid(b.left.start, b.left.end, left) &&
+      valid(b.right.start, b.right.end, right),
+  )
+}

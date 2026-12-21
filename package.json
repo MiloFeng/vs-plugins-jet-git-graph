@@ -1,0 +1,153 @@
+{
+  "name": "jetgit-graph",
+  "displayName": "JetGit Graph",
+  "description": "Visual Git branch graph, targeted branch operations, editable 3-way conflict merge editor, and configurable AutoFetch in the VS Code bottom panel. | 在底部面板提供 Git 分支图、定向分支操作、可编辑三栏冲突合并与可配置自动 Fetch。",
+  "publisher": "MiloFeng",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "keywords": [
+    "git",
+    "git graph",
+    "git log",
+    "branch",
+    "merge",
+    "conflict",
+    "three-way merge",
+    "cherry-pick",
+    "rebase",
+    "autofetch",
+    "分支图",
+    "冲突合并",
+    "三栏合并",
+    "分支管理"
+  ],
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0F1C33",
+    "theme": "dark"
+  },
+  "pricing": "Free",
+  "qna": "marketplace",
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionDependencies": [
+    "vscode.git"
+  ],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "jetgit",
+          "title": "Git",
+          "icon": "media/git.svg"
+        }
+      ]
+    },
+    "views": {
+      "jetgit": [
+        {
+          "type": "webview",
+          "id": "jetgit.log",
+          "name": "JetGit"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "jetgit.show",
+        "title": "JetGit: 打开分支图"
+      },
+      {
+        "command": "jetgit.branch",
+        "title": "JetGit: 分支操作"
+      },
+      {
+        "command": "jetgit.fetch",
+        "title": "JetGit: Fetch"
+      },
+      {
+        "command": "jetgit.auto",
+        "title": "JetGit: 配置 AutoFetch"
+      },
+      {
+        "command": "jetgit.conflicts",
+        "title": "JetGit: 处理冲突"
+      }
+    ],
+    "configuration": {
+      "title": "JetGit",
+      "properties": {
+        "jetgit.autoFetch.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "定时获取当前仓库的远端更新。"
+        },
+        "jetgit.autoFetch.intervalMinutes": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 35791,
+          "default": 10,
+          "description": "自动 Fetch 间隔（分钟）。"
+        }
+      }
+    }
+  },
+  "files": [
+    "out/extension.js",
+    "out/log.js",
+    "out/editor.js",
+    "media/git.svg",
+    "media/ui.css",
+    "media/icon.png",
+    "README.md",
+    "CHANGELOG.md",
+    "SUPPORT.md",
+    "PRIVACY.md",
+    "NOTICE.txt",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MiloFeng/vs-plugins-jet-git-graph.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MiloFeng/vs-plugins-jet-git-graph/issues"
+  },
+  "homepage": "https://github.com/MiloFeng/vs-plugins-jet-git-graph#readme",
+  "scripts": {
+    "build": "tsc -p . && esbuild src/extension.ts --bundle --platform=node --external:vscode --outfile=out/extension.js && esbuild src/log.ts src/editor.ts --bundle --minify --outdir=out",
+    "test": "npm run build && node --test test/*.test.cjs",
+    "package": "npm run build && vsce package --no-dependencies --githubBranch main",
+    "test:web": "node test/webview.cjs"
+  },
+  "devDependencies": {
+    "@codemirror/commands": "^6",
+    "@codemirror/lang-javascript": "^6",
+    "@codemirror/language": "^6",
+    "@codemirror/state": "^6",
+    "@codemirror/view": "^6",
+    "@lezer/highlight": "^1",
+    "@types/node": "^22.20.8",
+    "@types/vscode": "1.100.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.27.0",
+    "playwright-core": "1.56.1",
+    "prettier": "3",
+    "typescript": "5.9"
+  }
+}

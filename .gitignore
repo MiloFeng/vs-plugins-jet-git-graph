@@ -1,0 +1,10 @@
+node_modules/
+.build/
+out/
+.host/
+
+.DS_Store
+*.vsix
+*.log
+.env
+.env.*

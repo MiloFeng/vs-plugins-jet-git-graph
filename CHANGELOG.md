@@ -1,0 +1,33 @@
+# Changelog / 更新日志
+
+## 1.0.0
+
+### English
+- First stable **1.0.0** Marketplace release of **JetGit Graph** (`MiloFeng.jetgit-graph`) built on the audited and hardened runtime baseline.
+- Full **English & Simplified Chinese** bilingual Marketplace README with top language switcher, step-by-step workflow, command/settings reference, and `keybindings.json` shortcut setup guide.
+- Updated bilingual `CHANGELOG.md`, `SUPPORT.md`, and `PRIVACY.md`, bundled with MIT `LICENSE.txt` and CodeMirror 6 `NOTICE.txt`.
+
+### 简体中文
+- 基于终审放行与安全加固后的运行时基线发布 **JetGit Graph**（`MiloFeng.jetgit-graph`）首个 **1.0.0** 正式版本。
+- 全面升级为 **English / 简体中文双语说明**，包含顶部语言跳转、分步操作指南、全部 5 个命令与设置项速查表及 `keybindings.json` 快捷键自定义示例。
+- 同步更新双语更新日志、支持说明与隐私说明，完整随附 MIT `LICENSE.txt` 与第三方声明 `NOTICE.txt`。
+
+## 0.1.3
+
+- **EN**: Expanded Git diagnostic redaction across non-HTTP URLs, credentials, query strings, and auth headers; stripped `GIT_TRACE*` / `GIT_CURL_VERBOSE`; fixed modify/delete conflict deletion handling; blocked isolated-CR (`\r`) conflict files safely; preferred `vscode.git` binary path; tightened NTFS `.git` path checks and Webview CSP (`base-uri 'none'`, `form-action 'none'`); enforced 2 MB per-side Diff cap.
+- **中文**：扩展 Git 诊断脱敏范围并剥离 `GIT_TRACE*` / `GIT_CURL_VERBOSE`；修复删除/修改冲突写入空文件问题；安全拦截含孤立 CR（`\r`）的冲突文件；优先使用 `vscode.git` 绝对路径并收紧 NTFS `.git` 校验；补全 Webview CSP 与 2 MB Diff 上限。
+
+## 0.1.2
+
+- **EN**: Preserved original Git checkout line endings (LF/CRLF) when directly accepting a side or applying accept-all-left/right in the 3-way merge editor; respected `.gitattributes` / `core.autocrlf` for manual or mixed edits.
+- **中文**：修复 LF/CRLF 跨换行冲突在直接接受单侧或全部接受单侧后改写换行符的问题，手动或混合采纳默认沿用本地检出规则。
+
+## 0.1.1
+
+- **EN**: Added "Skip Empty Commit" recovery after resolving cherry-pick conflicts that produce an empty commit; fixed Fetch status race before initial Webview mount and duplicate hunk append on rapid double-clicks.
+- **中文**：新增 Cherry-Pick 空提交「跳过空提交」恢复流程；修复首帧加载前 Fetch 状态异常及快速连点重复追加代码块问题。
+
+## 0.1.0
+
+- **EN**: Initial preview with three-column Git branch graph, native read-only Diff, two-entry targeted branch actions, CodeMirror 6 editable 3-way conflict merger, and configurable AutoFetch.
+- **中文**：首次本地试用版本。实现三栏分支图、原生只读 Diff、双入口定向分支操作、可编辑三栏冲突合并器与可配置 AutoFetch。
