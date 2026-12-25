@@ -69,11 +69,17 @@ function mount(data: MergeData) {
     rg = el('div', 'ribbon')
   const label = (text: string) => el('div', 'label', text)
   grid.append(
-    label(data.hasLeft === false ? '左侧已删除' : data.rebase ? '变基基线 · Ours' : '本地 · Yours'),
+    label(
+      data.leftLabel ??
+        (data.hasLeft === false ? '左侧已删除' : data.rebase ? '变基基线 · Ours' : '本地 · Yours'),
+    ),
     el('div'),
     label('合并结果 · 可编辑'),
     el('div'),
-    label(data.hasRight === false ? '右侧已删除' : data.rebase ? '重放提交 · Theirs' : '目标 · Theirs'),
+    label(
+      data.rightLabel ??
+        (data.hasRight === false ? '右侧已删除' : data.rebase ? '重放提交 · Theirs' : '目标 · Theirs'),
+    ),
     l,
     lg,
     mid,
@@ -81,6 +87,15 @@ function mount(data: MergeData) {
     r,
   )
   app.replaceChildren(bar, grid)
+  let dirty = false
+  function resolved(event: MessageEvent) {
+    if (event.data?.type === 'resume') app.inert = false
+    if (event.data?.type === 'resolved' && !dirty) {
+      app.inert = true
+      vscode.postMessage({ type: 'closeClean' })
+    }
+  }
+  window.addEventListener('message', resolved)
   let frame = 0
   function repaint() {
     cancelAnimationFrame(frame)
@@ -98,7 +113,13 @@ function mount(data: MergeData) {
         syntaxHighlighting(highlight),
         EditorView.updateListener.of((u) => {
           const changed = u.docChanged || u.transactions.some((t) => t.effects.some((e) => e.is(replace)))
-          if (write && changed) syncStatus()
+          if (write && changed) {
+            dirty =
+              !u.state.doc.eq(initialDoc) ||
+              u.state.field(marks).some((m) => !!(m.left || m.right || m.manual || m.confirmed))
+            vscode.postMessage({ type: 'draft', dirty })
+            syncStatus()
+          }
           if (changed || u.geometryChanged) repaint()
         }),
         write
@@ -120,6 +141,7 @@ function mount(data: MergeData) {
   const left = editor(l, data.left),
     right = editor(r, data.right),
     result = editor(mid, data.base, true)
+  const initialDoc = result.state.doc
   const current = () => result.state.field(marks)
   const unresolved = (m: Mark, i: number) =>
     (chunks[i].kind === 'both' || m.manual) && !m.confirmed && !(m.left && m.right)
@@ -227,6 +249,7 @@ function mount(data: MergeData) {
           ) &&
           clean(data[side]) === text,
       )
+      if (data.leftLabel) app.inert = true
       vscode.postMessage({ type: 'apply', text: source ? data[source] : text, source: source ?? 'manual' })
     },
     'primary',
@@ -359,6 +382,7 @@ function mount(data: MergeData) {
   window.addEventListener(
     'pagehide',
     () => {
+      window.removeEventListener('message', resolved)
       observer.disconnect()
       clearTimeout(reset)
       cancelAnimationFrame(frame)

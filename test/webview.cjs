@@ -46,6 +46,11 @@ async function run() {
     await page.locator('.pane .cm-content').nth(1).click()
     await page.keyboard.press('ControlOrMeta+Home')
     await page.keyboard.type('/* resolved */')
+    assert.deepEqual(await page.evaluate(() => window.output), { type: 'draft', dirty: true })
+    await page.evaluate(() =>
+      window.dispatchEvent(new MessageEvent('message', { data: { type: 'resolved' } })),
+    )
+    assert.equal(await page.locator('main').evaluate((node) => node.inert), false)
     await click('标记手动已解决 · 1')
     await page.locator('.primary').click()
     assert.match(await output(), /resolved/)
@@ -601,6 +606,69 @@ async function run() {
       }
       await dismiss()
     }
+    const conflicts = {
+      key: 'conflict-key',
+      op: 'merge',
+      title: unsafe,
+      left: 'test',
+      right: 'front-fix-pagelang',
+      rows: ['a/index.html', 'b/index.html', unsafe].map((path) => ({
+        path,
+        code: 'UU',
+        left: '已修改',
+        right: '已修改',
+      })),
+    }
+    await event({ type: 'conflicts', data: conflicts })
+    const files = log.locator('.conflict-file')
+    const group = log.locator('.conflict-group').first()
+    const menuItems = log.locator('.conflict-menu button')
+    assert.equal(await files.count(), 3)
+    assert.equal(await log.locator('.conflict-view img').count(), 0)
+    assert.ok(await log.locator('.conflict-view .primary').isDisabled())
+    await files.first().hover()
+    await files.first().locator('.take').last().click()
+    assert.deepEqual(await outputOf(), {
+      type: 'conflicts',
+      op: 'accept',
+      key: conflicts.key,
+      scope: 'selected',
+      side: 'right',
+      paths: ['a/index.html'],
+    })
+    await files.first().dblclick()
+    assert.equal((await outputOf()).op, 'open')
+    await files.nth(1).click({ modifiers: ['Shift'] })
+    await files.first().click({ button: 'right' })
+    await menuItems.first().click()
+    assert.deepEqual((await outputOf()).paths, ['a/index.html', 'b/index.html'])
+    await log.locator('.conflict-view input').fill('b/')
+    assert.equal(await files.count(), 1)
+    await group.click({ button: 'right' })
+    assert.match(await menuItems.last().innerText(), /front-fix-pagelang.*3/)
+    await menuItems.last().click()
+    assert.deepEqual(await outputOf(), {
+      type: 'conflicts',
+      op: 'accept',
+      key: conflicts.key,
+      scope: 'all',
+      side: 'right',
+    })
+    await prompt({ danger: true, info: '删除 1', label: '确认并暂存' })
+    await dialog.getByText('取消', { exact: true }).click()
+    assert.equal((await outputOf()).action, 'cancel')
+    await dismiss()
+    await event({
+      type: 'conflicts',
+      data: { ...conflicts, rows: [{ path: 'b/index.html', code: '', result: '已修改' }] },
+    })
+    assert.ok(await log.locator('.conflict-view .primary').isEnabled())
+    await event({ type: 'conflicts', event: 'close' })
+    assert.equal(await log.locator('main').evaluate((node) => node.inert), false)
+    assert.equal(await log.locator('.conflict-view').count(), 0)
+    await state({ op: 'merge', conflicts: ['index.html'] })
+    await log.getByRole('button', { name: '处理冲突（1）', exact: true }).click()
+    assert.deepEqual(await outputOf(), { type: 'conflicts', token: 'other' })
     assert.deepEqual(errors, [])
     console.log(
       '浏览器通过：同帧双击、撤销重做、手动编辑、换行、删除与空文件、异常消息恢复、分支树、菜单关闭、双栏比较与路径筛选、冲突菜单、远端分组、空仓库与分离 HEAD、文本转义、回退强推与输入法 Enter 保护',

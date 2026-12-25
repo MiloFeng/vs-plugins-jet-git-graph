@@ -1003,3 +1003,631 @@ test('推送期间新增上游配置，成功回执不覆盖已有配置', async
   assert.equal((await g('config', 'branch.main.merge')).trim(), 'refs/heads/manual')
   assert.equal((await g('--git-dir=' + bare, 'rev-parse', 'refs/heads/new')).trim(), ref.oid)
 })
+
+const { conflictSnapshot, resolveConflictBatch, hasDirtyFile, removes } = require('../.build/git')
+const acceptBatch = (r, state, paths = state.conflicts, side = 'right', blocked = async () => undefined) =>
+  resolveConflictBatch(r, state, paths, side, blocked, () => true)
+
+async function buildConflict(t) {
+  const f = await fixture(t)
+  const { root, g, write } = f
+  await fs.mkdir(path.join(root, 'dist'))
+  await fs.mkdir(path.join(root, 'lazy'))
+  await write('old index', 'index.html')
+  await write('rename this unique chunk', 'dist/base.123.js')
+  await write('old obsolete', 'dist/a.456.js')
+  await write('old lazy', 'lazy/b.789.js')
+  await g('add', '.')
+  await g('commit', '-m', 'assets')
+  await g('config', 'core.filemode', 'false')
+  await g('branch', 'test')
+  await g('switch', '-c', 'front-fix-pagelang')
+  await g('mv', 'dist/base.123.js', 'dist/new.abc.js')
+  await g('rm', 'dist/a.456.js')
+  await write(Buffer.from([0, 255, 13, 32]), 'lazy/b.789.js')
+  await write('source', 'dist/new.css')
+  await write('dist/new.abc.js\nlazy/b.789.js\ndist/new.css', 'index.html')
+  await g('add', '.')
+  await g('update-index', '--chmod=+x', 'lazy/b.789.js')
+  await g('commit', '-m', 'new assets')
+  await g('switch', 'test')
+  await g('mv', 'dist/base.123.js', 'dist/test.def.js')
+  await g('rm', 'lazy/b.789.js')
+  await write('test obsolete', 'dist/a.456.js')
+  await write('test branch only', 'dist/unrelated.js')
+  await write('test index', 'index.html')
+  await g('add', '.')
+  await g('commit', '-m', 'test assets')
+  await assert.rejects(g('merge', 'front-fix-pagelang'))
+  return f
+}
+test('构建产物 · 哈希改名、增删与二进制，全部接受来源后手动继续', async (t) => {
+  const { root, r, g, write } = await buildConflict(t)
+  await fs.unlink(path.join(root, 'dist/a.456.js'))
+  await fs.unlink(path.join(root, 'lazy/b.789.js'))
+  await fs.rmdir(path.join(root, 'lazy'))
+  const absent = path.join(root, 'lazy/b.789.js')
+  assert.equal(await hasDirtyFile(absent, [absent]), true)
+  assert.equal(await hasDirtyFile(absent, [path.join(root, 'index.html')]), false)
+  const state = await conflictSnapshot(r)
+  assert.equal(state.title, '将 front-fix-pagelang 合并到 test')
+  assert.deepEqual(state.rows.map((row) => row.code).sort(), ['AU', 'DD', 'DU', 'UA', 'UD', 'UU'])
+  assert.equal(state.rows.find((row) => row.code === 'UA').left, '无对应文件')
+  assert.equal(state.rows.filter((row) => removes(row, 'right')).length, 2)
+  const result = await acceptBatch(r, state)
+  assert.deepEqual(result, { succeeded: state.conflicts, failed: [], skipped: [], pending: [], warnings: [] })
+  assert.deepEqual(
+    (await fs.readdir(state.dir)).filter((file) => file.startsWith('.jetgit-')),
+    [],
+  )
+  const resolved = await conflictSnapshot(r, state.conflicts)
+  assert.equal(resolved.operationKey, state.operationKey)
+  assert.equal(resolved.conflicts.length, 0)
+  assert.equal(resolved.op, 'merge')
+  for (const name of state.conflicts) {
+    assert.equal(
+      await g('ls-files', '-s', '--', name),
+      (await g('ls-tree', 'front-fix-pagelang', '--', name)).replace(' blob ', ' ').replace('\t', ' 0\t'),
+    )
+  }
+  for (const name of ['dist/base.123.js', 'dist/test.def.js', 'dist/a.456.js'])
+    await assert.rejects(fs.stat(path.join(root, name)), { code: 'ENOENT' })
+  for (const file of (await fs.readFile(path.join(root, 'index.html'), 'utf8')).split('\n'))
+    assert.deepEqual(
+      await fs.readFile(path.join(root, file)),
+      await r.raw(['show', 'front-fix-pagelang:' + file]),
+    )
+  assert.equal(await fs.readFile(path.join(root, 'dist/unrelated.js'), 'utf8'), 'test branch only')
+  await write('added while confirming', 'extra')
+  await g('add', 'extra')
+  await assert.rejects(
+    r.finish('merge', false, undefined, { key: resolved.key, valid: () => true }),
+    /重新确认/,
+  )
+  await g('restore', '--staged', 'extra')
+  const fresh = await r.finishSnapshot()
+  await r.finish('merge', false, undefined, { key: fresh.key, valid: () => true })
+  assert.equal((await r.state()).op, '')
+  assert.equal(await g('show', 'HEAD:index.html'), await g('show', 'front-fix-pagelang:index.html'))
+})
+test('构建产物 · DD 保留再出现文件，跳过草稿，外部暂存后停止', async (t) => {
+  const { root, r, g, write } = await buildConflict(t)
+  const dd = 'dist/base.123.js'
+  await write('later', dd)
+  const state = await conflictSnapshot(r)
+  const result = await acceptBatch(r, state, [dd, 'index.html'], 'left', async (name) =>
+    name === 'index.html' ? '草稿' : undefined,
+  )
+  assert.deepEqual(result.succeeded, [dd])
+  assert.match(result.skipped[0], /草稿/)
+  assert.equal(await fs.readFile(path.join(root, dd), 'utf8'), 'later')
+  assert.equal(await g('ls-files', '--', dd), '')
+  const next = await conflictSnapshot(r)
+  await write('external', 'index.html')
+  const changed = await acceptBatch(r, next, ['index.html'])
+  assert.match(changed.failed[0], /外部修改/)
+  await g('add', 'index.html')
+  assert.deepEqual((await acceptBatch(r, next)).pending, next.conflicts)
+})
+test('构建产物 · 暂存发布失败恢复覆盖和删除，外部写入保留备份', async (t) => {
+  const { root, r, g, write } = await buildConflict(t)
+  const original = r.finishSnapshot.bind(r)
+  for (const [name, external] of [
+    ['index.html', false],
+    ['dist/a.456.js', false],
+    ['index.html', true],
+  ]) {
+    const state = await conflictSnapshot(r)
+    const file = path.join(root, name)
+    const before = await fs.readFile(file)
+    let calls = 0
+    r.finishSnapshot = async (own) => {
+      if (own && ++calls === 2) {
+        if (external) await write('other program', name)
+        throw Error('injected failure')
+      }
+      return original(own)
+    }
+    const result = await acceptBatch(r, state, [name])
+    r.finishSnapshot = original
+    assert.equal(result.failed.length, 1)
+    assert.equal((await original()).key, state.key)
+    assert.deepEqual(await fs.readFile(file), external ? Buffer.from('other program') : before)
+    if (external) {
+      const backup = (await fs.readdir(state.dir)).find((p) => p.startsWith('.jetgit-'))
+      assert.ok(backup && result.failed[0].includes(backup))
+      assert.deepEqual(await fs.readFile(path.join(state.dir, backup)), before)
+    } else assert.match(result.failed[0], /已恢复/)
+  }
+  assert.ok(await g('ls-files', '-u'))
+})
+test('构建产物 · 拦截父目录链接、硬链接和同名目录', async (t) => {
+  const { root, r } = await buildConflict(t)
+  const dist = path.join(root, 'dist')
+  await fs.rename(dist, dist + '-real')
+  await fs.symlink(dist + '-real', dist, process.platform === 'win32' ? 'junction' : 'dir')
+  await fs.link(path.join(root, 'index.html'), path.join(root, 'hard'))
+  await fs.unlink(path.join(root, 'lazy/b.789.js'))
+  await fs.mkdir(path.join(root, 'lazy/b.789.js'))
+  const state = await conflictSnapshot(r)
+  assert.ok(state.rows.every((row) => row.blocked))
+  assert.equal((await acceptBatch(r, state)).skipped.length, state.conflicts.length)
+  assert.equal((await r.finishSnapshot()).key, state.key)
+})
+test('变基左右保持基线和重放语义，AA 孤立 CR 可直接接受', async (t) => {
+  const { r, g, commit } = await fixture(t)
+  await g('switch', '-c', 'topic')
+  await commit('topic\rtext', 'bundle.js')
+  await g('switch', 'main')
+  await commit('main', 'bundle.js')
+  await g('switch', 'topic')
+  await assert.rejects(g('rebase', 'main'))
+  const state = await conflictSnapshot(r)
+  assert.match(state.left, /变基基线.*main/)
+  assert.match(state.right, /重放提交.*topic/)
+  assert.equal(state.rows[0].code, 'AA')
+  assert.deepEqual((await acceptBatch(r, state)).succeeded, ['bundle.js'])
+  assert.equal(await g('show', ':bundle.js'), 'topic\rtext')
+})
+
+async function conflictHost(t, root) {
+  const events = []
+  const disposable = () => ({ dispose() {} })
+  const uri = (fsPath) => ({ scheme: 'file', fsPath })
+  let receive,
+    edit,
+    closed = false
+  function view(editor) {
+    let end
+    return {
+      visible: true,
+      webview: {
+        asWebviewUri: (x) => x.fsPath,
+        onDidReceiveMessage: (cb) => {
+          if (editor) edit = cb
+          else receive = cb
+          return disposable()
+        },
+        postMessage: async (m) => {
+          events.push(m)
+          return true
+        },
+      },
+      onDidChangeVisibility: disposable,
+      onDidDispose: (cb) => {
+        end = cb
+        return disposable()
+      },
+      dispose() {
+        closed = true
+        end?.()
+      },
+    }
+  }
+  const api = {
+    repositories: [{ rootUri: uri(root), state: { onDidChange: disposable } }],
+    onDidOpenRepository: disposable,
+    onDidCloseRepository: disposable,
+  }
+  const vscode = {
+    extensions: { getExtension: () => ({ activate: async () => ({ getAPI: () => api }) }) },
+    Uri: { file: uri, joinPath: (base, ...parts) => uri(path.join(base.fsPath, ...parts)) },
+    StatusBarAlignment: { Left: 1 },
+    ViewColumn: { Active: 1 },
+    Disposable: class {
+      constructor(fn) {
+        this.dispose = fn
+      }
+    },
+    commands: { registerCommand: disposable },
+    workspace: {
+      isTrusted: true,
+      textDocuments: [],
+      getConfiguration: () => ({ get: () => false }),
+      registerTextDocumentContentProvider: disposable,
+      onDidCloseTextDocument: disposable,
+      onDidChangeConfiguration: disposable,
+    },
+    window: {
+      createStatusBarItem: () => ({ ...disposable(), show() {}, hide() {} }),
+      registerWebviewViewProvider: (_, provider) => {
+        provider.resolveWebviewView(view(false))
+        return disposable()
+      },
+      createWebviewPanel: () => view(true),
+      showErrorMessage: (message) => events.push({ type: 'error', message }),
+      showWarningMessage: (message) => events.push({ type: 'warning', message }),
+    },
+  }
+  // Inject only VS Code. The host, prompt session and repository are real.
+  const file = require.resolve('../.build/extension')
+  const load = require('node:module').createRequire(file)
+  const host = {}
+  require('node:vm').compileFunction(await fs.readFile(file, 'utf8'), ['exports', 'require'])(host, (id) =>
+    id === 'vscode' ? vscode : load(id),
+  )
+  const subscriptions = []
+  t.after(() => subscriptions.forEach((s) => s.dispose()))
+  await host.activate({ subscriptions, extensionUri: uri(root) })
+  const take = async (type, match = () => true) => {
+    for (let i = 0; i < 500; i++) {
+      const at = events.findIndex((m) => m.type === type && match(m) && (type !== 'conflicts' || m.data))
+      if (at >= 0) return events.splice(at, 1)[0]
+      await new Promise((done) => setTimeout(done, 20))
+    }
+    assert.fail('未收到 ' + type + ' ' + JSON.stringify(events.filter((e) => e.type === 'error')))
+  }
+  return {
+    take,
+    receive,
+    edit: (m) => edit(m),
+    closed: () => closed,
+    documents: vscode.workspace.textDocuments,
+  }
+}
+
+test('冲突宿主 · 确认范围、取消零写入、草稿保护与继续门禁', async (t) => {
+  const { root, r } = await buildConflict(t)
+  const before = await r.finishSnapshot()
+  const index = path.join(root, 'index.html')
+  const original = await fs.readFile(index)
+  const { take, receive, edit, closed } = await conflictHost(t, root)
+  let session = (await take('conflicts')).data
+  const send = (extra) => receive({ type: 'conflicts', key: session.key, ...extra })
+  send({ op: 'accept', scope: 'all', side: 'right' })
+  const check = await take('prompt')
+  assert.equal(check.prompt.danger, true)
+  assert.match(check.prompt.info, /含搜索隐藏项.*6/)
+  assert.match(check.prompt.info, /删除 2/)
+  assert.match(check.prompt.info, /dist\/a\.456\.js/)
+  receive({ type: 'prompt', key: check.key, action: 'cancel' })
+  session = (await take('conflicts')).data
+  assert.equal((await r.finishSnapshot()).key, before.key)
+  assert.deepEqual(await fs.readFile(index), original)
+  send({ op: 'open', scope: 'selected', paths: ['index.html'] })
+  session = (await take('conflicts')).data
+  edit({ type: 'draft', dirty: true })
+  send({ op: 'accept', scope: 'selected', paths: ['index.html', 'dist/a.456.js'], side: 'right' })
+  const confirm = await take('prompt')
+  assert.match(confirm.prompt.info, /跳过 1/)
+  receive({ type: 'prompt', key: confirm.key, action: 'submit', value: 'ok' })
+  session = (await take('conflicts')).data
+  assert.match(session.report, /成功 1.*跳过 1/)
+  assert.match(session.report, /三栏有未应用草稿/)
+  assert.equal(closed(), false)
+  assert.deepEqual(await fs.readFile(index), original)
+  assert.equal((await r.state()).conflicts.length, 5)
+  send({ op: 'continue' })
+  assert.match((await take('error')).message, /重新确认/)
+  await take('conflicts')
+  assert.equal((await r.state()).op, 'merge')
+})
+
+test('大包超过三栏上限 · 不让 clean 过滤器改写已选择的对象', async (t) => {
+  const { r, g, commit, root } = await fixture(t)
+  await g('switch', '-c', 'topic')
+  const bundle = 'topic' + 'x'.repeat(2100000)
+  await commit(bundle)
+  await g('switch', 'main')
+  await commit('current')
+  await assert.rejects(g('merge', 'topic'))
+  await fs.writeFile(path.join(root, '.git', 'info', 'attributes'), 'a.js filter=replace\n')
+  await g('config', 'filter.replace.clean', 'git hash-object --stdin')
+  await assert.rejects(conflict(r, 'a.js'), /过大/)
+  const state = await conflictSnapshot(r)
+  const oid = state.entries.get('a.js').get(3).id
+  assert.deepEqual((await acceptBatch(r, state)).succeeded, ['a.js'])
+  assert.equal((await g('rev-parse', ':a.js')).trim(), oid)
+  assert.equal(await fs.readFile(path.join(root, 'a.js'), 'utf8'), bundle)
+})
+
+for (const name of ['index.html', 'dist/new.css', 'dirty'])
+  test('中止二次确认 · 拦截保存或未保存编辑 ' + name, async (t) => {
+    const { root, r, write } = await buildConflict(t)
+    const { take, receive, documents } = await conflictHost(t, root)
+    const before = await r.finishSnapshot()
+    const submit = (m) => receive({ type: 'prompt', key: m.key, action: 'submit', value: 'ok' })
+    const { data } = await take('conflicts')
+    receive({ type: 'conflicts', key: data.key, op: 'abort' })
+    submit(await take('prompt'))
+    const second = await take('prompt')
+    if (name === 'dirty')
+      documents.push({ isDirty: true, uri: { scheme: 'file', fsPath: path.join(root, 'index.html') } })
+    else await write('EXTERNAL SAVE', name)
+    submit(second)
+    const next = await take('conflicts')
+    assert.match(next.data.report || '', /重新确认|未保存/)
+    assert.equal((await r.finishSnapshot()).key, before.key)
+    if (name !== 'dirty') assert.equal(await fs.readFile(path.join(root, name), 'utf8'), 'EXTERNAL SAVE')
+  })
+
+test('单侧写入 · 最后一次异步脏文档检测期间保存，不覆盖也不删除', async (t) => {
+  const { root, r, write } = await buildConflict(t)
+  const original = r.finishSnapshot.bind(r)
+  let armed = false
+  r.finishSnapshot = async (own) => {
+    const snapshot = await original(own)
+    if (own) armed = true
+    return snapshot
+  }
+  for (const name of ['index.html', 'dist/a.456.js']) {
+    armed = false
+    const state = await conflictSnapshot(r)
+    let injected = false
+    const result = await acceptBatch(r, state, [name], 'right', async () => {
+      if (armed && !injected) {
+        injected = true
+        await write('EXTERNAL SAVE', name)
+      }
+    })
+    assert.ok(injected)
+    assert.equal(await fs.readFile(path.join(root, name), 'utf8'), 'EXTERNAL SAVE')
+    assert.equal(result.failed.length, 1)
+    assert.equal(result.succeeded.length, 0)
+    assert.equal((await original()).key, state.key)
+  }
+})
+
+test('单侧写入 · 检查后移走原文件前的替换必须保留真实保存内容', async (t) => {
+  const { root, r } = await buildConflict(t)
+  const rename = fs.rename.bind(fs)
+  const state = await conflictSnapshot(r)
+  const file = path.join(root, 'index.html')
+  let injected = false
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (!injected && (from === file || to === file)) {
+      injected = true
+      const external = path.join(root, 'editor-save')
+      await fs.writeFile(external, 'EXTERNAL SAVE')
+      await rename(external, file)
+    }
+    return rename(from, to)
+  })
+  const result = await acceptBatch(r, state, ['index.html'])
+  assert.ok(injected)
+  assert.equal(await fs.readFile(file, 'utf8'), 'EXTERNAL SAVE')
+  assert.equal(result.failed.length, 1)
+  assert.equal((await r.finishSnapshot()).key, state.key)
+})
+
+test('关闭冲突列表 · 恢复失败独立通知备份位置，仅后续文件计入未执行', async (t) => {
+  const { root, r, write } = await buildConflict(t)
+  const state = await r.finishSnapshot()
+  const { take, receive } = await conflictHost(t, root)
+  const { data } = await take('conflicts')
+  const name = 'dist/a.456.js'
+  const before = await fs.readFile(path.join(root, name))
+  const snapshot = Repo.prototype.finishSnapshot
+  let calls = 0
+  t.mock.method(Repo.prototype, 'finishSnapshot', async function (own) {
+    if (own && ++calls === 2) {
+      await write('EXTERNAL SAVE', name)
+      receive({ type: 'conflicts', key: data.key, op: 'close' })
+    }
+    return snapshot.call(this, own)
+  })
+  receive({
+    type: 'conflicts',
+    key: data.key,
+    op: 'accept',
+    scope: 'selected',
+    paths: [name, 'index.html'],
+    side: 'right',
+  })
+  const prompt = await take('prompt')
+  receive({ type: 'prompt', key: prompt.key, action: 'submit', value: 'ok' })
+  const summary = await take('notices', (m) => m.notices.some((n) => n.title.includes('未执行')))
+  assert.match(summary.notices[0].title, /成功 0.*失败 1.*未执行 1/)
+  const backup = (await fs.readdir(state.dir)).find((x) => x.startsWith('.jetgit-'))
+  assert.ok(backup)
+  const notice = await take('error')
+  assert.ok(notice.message.includes(path.join(state.dir, backup)))
+  assert.ok(notice.message.includes(name))
+  assert.deepEqual(await fs.readFile(path.join(state.dir, backup)), before)
+  assert.equal(await fs.readFile(path.join(root, name), 'utf8'), 'EXTERNAL SAVE')
+  assert.equal((await r.finishSnapshot()).key, state.key)
+})
+
+test('中止二次确认 · 工作区未变时允许中止', async (t) => {
+  const { root, r } = await buildConflict(t)
+  const { take, receive } = await conflictHost(t, root)
+  const { data } = await take('conflicts')
+  receive({ type: 'conflicts', key: data.key, op: 'abort' })
+  for (let i = 0; i < 2; i++) {
+    const prompt = await take('prompt')
+    receive({ type: 'prompt', key: prompt.key, action: 'submit', value: 'ok' })
+  }
+  await take('notices', (m) => m.notices.some((n) => n.title === '中止 merge'))
+  assert.equal((await r.state()).op, '')
+  assert.equal(await fs.readFile(path.join(root, 'index.html'), 'utf8'), 'test index')
+})
+
+test('单侧写入 · 写入前已打开的文件句柄后续保存，恢复实际原文件', async (t) => {
+  const { root, r } = await buildConflict(t)
+  const state = await conflictSnapshot(r)
+  const name = 'index.html'
+  const file = path.join(root, name)
+  const descriptor = await fs.open(file, 'r+')
+  const original = r.finishSnapshot.bind(r)
+  let calls = 0
+  r.finishSnapshot = async (own) => {
+    if (own && ++calls === 2) {
+      await descriptor.truncate(0)
+      await descriptor.writeFile('EXTERNAL SAVE')
+    }
+    return original(own)
+  }
+  try {
+    const result = await acceptBatch(r, state, [name])
+    assert.equal(result.failed.length, 1)
+    assert.equal(await fs.readFile(file, 'utf8'), 'EXTERNAL SAVE')
+    assert.equal((await original()).key, state.key)
+  } finally {
+    await descriptor.close()
+  }
+})
+
+test('冲突宿主 · 主面板横幅可重新打开列表，旧会话不能关闭新列表', async (t) => {
+  const { root, r } = await buildConflict(t)
+  const { take, receive } = await conflictHost(t, root)
+  const { data: first } = await take('conflicts')
+  const { data: log } = await take('log')
+  receive({ type: 'conflicts', key: first.key, op: 'close' })
+  receive({ type: 'conflicts', token: log.token })
+  const { data: next } = await take('conflicts')
+  assert.notEqual(next.key, first.key)
+  assert.deepEqual(next.rows, first.rows)
+  receive({ type: 'conflicts', key: first.key, op: 'close' })
+  receive({ type: 'conflicts', key: next.key, op: 'accept', scope: 'all', side: 'right' })
+  const prompt = await take('prompt')
+  receive({ type: 'prompt', key: prompt.key, action: 'cancel' })
+  await take('conflicts')
+  assert.deepEqual(
+    (await r.state()).conflicts,
+    first.rows.map((row) => row.path),
+  )
+})
+
+// The editor keeps the original inode open across JetGit's move to the backup.
+// Inject the save after the final pre-publish guard without relying on timers.
+async function saveAtIndexPublish(t, root, dir, name, after = false) {
+  const descriptor = await fs.open(path.join(root, name), 'r+')
+  t.after(() => descriptor.close())
+  const rename = fs.rename.bind(fs)
+  const live = path.join(dir, 'index')
+  const bytes = Buffer.from('EXTERNAL SAVE · ' + name)
+  let saved = false
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (saved || from !== live + '.lock' || to !== live) return rename(from, to)
+    if (after) await rename(from, to)
+    await descriptor.truncate(0)
+    await descriptor.writeFile(bytes)
+    saved = true
+    if (!after) await rename(from, to)
+  })
+  return async () => {
+    assert.ok(saved, '应在索引替换时写入旧句柄')
+    const backups = (await fs.readdir(dir)).filter((file) => file.startsWith('.jetgit-'))
+    assert.equal(backups.length, 1, '外部保存必须有可恢复的备份')
+    const file = path.join(dir, backups[0])
+    assert.deepEqual(await fs.readFile(file), bytes)
+    return file
+  }
+}
+
+for (const name of ['index.html', 'dist/a.456.js']) {
+  test('索引发布 · 旧句柄保存后保留备份并独立通知 · ' + name, async (t) => {
+    const { root, r, g } = await buildConflict(t)
+    const state = await conflictSnapshot(r)
+    const { take, receive } = await conflictHost(t, root)
+    const { data: first } = await take('conflicts')
+    const { data: log } = await take('log')
+    receive({ type: 'conflicts', key: first.key, op: 'close' })
+    receive({ type: 'conflicts', token: log.token })
+    const { data } = await take('conflicts')
+    const checkBackup = await saveAtIndexPublish(t, root, state.dir, name)
+    receive({
+      type: 'conflicts',
+      key: data.key,
+      op: 'accept',
+      scope: 'selected',
+      paths: [name],
+      side: 'right',
+    })
+    const prompt = await take('prompt')
+    receive({ type: 'prompt', key: prompt.key, action: 'submit', value: 'ok' })
+    const { data: refreshed } = await take('conflicts')
+    const backup = await checkBackup()
+    assert.match(refreshed.report, /成功 1.*失败 0.*警告 1/)
+    assert.ok(refreshed.report.includes(backup))
+    const { message } = await take('warning')
+    assert.match(message, /已暂存.*额外保存/)
+    assert.ok(message.includes(name) && message.includes(backup))
+    assert.equal((await r.stages()).has(name), false)
+    const expected = state.entries.get(name).get(3)
+    if (expected) {
+      assert.equal((await g('rev-parse', ':' + name)).trim(), expected.id)
+      assert.deepEqual(
+        await fs.readFile(path.join(root, name)),
+        await r.raw(['cat-file', 'blob', expected.id]),
+      )
+    } else {
+      assert.equal(await g('ls-files', '--', name), '')
+      await assert.rejects(fs.stat(path.join(root, name)), { code: 'ENOENT' })
+    }
+  })
+}
+
+test('索引发布 · 三栏手动结果已暂存，保留发布后旧句柄的保存', async (t) => {
+  const { root, r, g } = await buildConflict(t)
+  const { take, receive, edit } = await conflictHost(t, root)
+  const name = 'index.html'
+  const { data } = await take('conflicts')
+  receive({ type: 'conflicts', key: data.key, op: 'open', scope: 'selected', paths: [name] })
+  await take('conflicts')
+  const checkBackup = await saveAtIndexPublish(t, root, await r.dir(), name, true)
+  edit({ type: 'apply', source: 'manual', text: 'MANUAL RESULT' })
+  const prompt = await take('prompt')
+  receive({ type: 'prompt', key: prompt.key, action: 'submit', value: 'ok' })
+  const { message } = await take('warning')
+  assert.ok(message.includes(await checkBackup()))
+  assert.equal(await g('show', ':' + name), 'MANUAL RESULT')
+  assert.equal(await fs.readFile(path.join(root, name), 'utf8'), 'MANUAL RESULT')
+  await take('conflicts')
+})
+
+test('索引发布 · 清理备份瞬间旧句柄写入，保留内容并继续下一项', async (t) => {
+  const { root, r } = await buildConflict(t)
+  const state = await conflictSnapshot(r)
+  const names = ['dist/a.456.js', 'index.html']
+  const descriptor = await fs.open(path.join(root, names[0]), 'r+')
+  const unlink = fs.unlink.bind(fs)
+  let backup
+  const extra = Buffer.from([0, 1, 255, 0, 13])
+  t.mock.method(fs, 'unlink', async (file) => {
+    if (!backup && path.dirname(file) === state.dir && path.basename(file).startsWith('.jetgit-')) {
+      backup = file
+      await descriptor.truncate(0)
+      await descriptor.writeFile(extra)
+    }
+    return unlink(file)
+  })
+  try {
+    const result = await acceptBatch(r, state, names)
+    assert.deepEqual(result.succeeded, names)
+    assert.equal(result.warnings.length, 1)
+    assert.ok(backup && result.warnings[0].includes(backup))
+    assert.deepEqual(await fs.readFile(backup), extra)
+    assert.equal((await r.state()).conflicts.length, 4)
+  } finally {
+    await descriptor.close()
+  }
+})
+
+test('索引发布 · 备份校验失败仍保留原件且不回滚暂存', async (t) => {
+  const { root, r, g } = await buildConflict(t)
+  const state = await conflictSnapshot(r)
+  const name = 'index.html'
+  const before = await fs.readFile(path.join(root, name))
+  const rename = fs.rename.bind(fs)
+  const lstat = fs.lstat.bind(fs)
+  let published = false
+  let backup
+  t.mock.method(fs, 'rename', async (from, to) => {
+    await rename(from, to)
+    if (to === path.join(state.dir, 'index')) published = true
+  })
+  t.mock.method(fs, 'lstat', async (file, ...args) => {
+    if (published && path.dirname(file) === state.dir && path.basename(file).startsWith('.jetgit-')) {
+      backup = file
+      throw Object.assign(Error('injected I/O failure'), { code: 'EIO' })
+    }
+    return lstat(file, ...args)
+  })
+  const result = await acceptBatch(r, state, [name])
+  assert.deepEqual(result.succeeded, [name])
+  assert.deepEqual(result.failed, [])
+  assert.ok(backup && result.warnings[0].includes(backup))
+  assert.deepEqual(await fs.readFile(backup), before)
+  assert.equal((await g('rev-parse', ':' + name)).trim(), state.entries.get(name).get(3).id)
+})

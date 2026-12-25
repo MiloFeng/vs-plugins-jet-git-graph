@@ -5,7 +5,18 @@ import { pushDialog } from './push'
 import { Notice, Prompt } from './model'
 import { basename, isAbsolute } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { Repo, StaleOperation, conflict, hasDirtyFile } from './git'
+import {
+  Repo,
+  StaleOperation,
+  conflict,
+  hasDirtyFile,
+  conflictSnapshot,
+  ConflictSnapshot,
+  prepareAbort,
+  previewStage,
+  removes,
+  resolveConflictBatch,
+} from './git'
 import {
   branchOps,
   commitOps,
@@ -64,7 +75,12 @@ class Workspace {
   private timer?: NodeJS.Timeout
   private previous = ''
   private known = new Set<string>()
-  private prompt = false
+  private session?: { key: string; snapshot: ConflictSnapshot; report?: string }
+  private generation = 0
+  private handling = false
+  private activeOperation = ''
+  private drafts = new Set<string>()
+  private writing = new Set<string>()
   private editors = new Map<string, v.WebviewPanel>()
   private controller = new AbortController()
   constructor(
@@ -75,6 +91,9 @@ class Workspace {
     readonly currentLog: () => LogData | undefined,
     readonly failure: (e: unknown) => void,
     readonly notify: (title: string, detail: string, kind?: Notice['kind']) => void,
+    readonly post: (data: object) => void,
+    readonly active: () => boolean,
+    readonly preview: (name: string, text: string) => Promise<void>,
     gitPath?: string,
   ) {
     this.repo = new Repo(source.rootUri.fsPath, gitPath)
@@ -115,10 +134,21 @@ class Workspace {
     this.repo.dispose()
   }
   observe(s: Overview) {
-    if (!s.op && !s.conflicts.length) this.known.clear()
+    if (this.session && !this.handling && !this.writing.size)
+      void this.list(false).catch((e) => {
+        if (e instanceof StaleOperation) this.schedule()
+        else this.failure(e)
+      })
+    if (!s.op && !s.conflicts.length && !this.session) this.known.clear()
     s.conflicts.forEach((p) => this.known.add(p))
     const key = s.op + '|' + s.conflicts.join('\0')
-    if (this.previous !== key && s.conflicts.length && !this.prompt && !this.editors.size) {
+    if (
+      this.previous !== key &&
+      s.conflicts.length &&
+      !this.session &&
+      !this.handling &&
+      !this.editors.size
+    ) {
       this.notify('存在未解决的冲突', (s.op || '冲突') + ' · ' + s.conflicts.length + ' 个文件', 'warning')
       if (!this.ui.busy) void this.list().catch(this.failure)
     }
@@ -237,176 +267,334 @@ class Workspace {
       if (!now.conflicts.length) throw e
       this.notify(title + '遇到冲突', diagnostic(e), 'warning')
       this.previous = now.op + '|' + now.conflicts.join('\0')
-      if (!this.prompt && !this.ui.busy) void this.list().catch(this.failure)
+      if (!this.session && !this.handling && !this.ui.busy) void this.list().catch(this.failure)
     } finally {
       this.schedule()
     }
   }
-  async list() {
-    if (this.prompt) return
-    this.prompt = true
+  closeList() {
+    this.generation++
+    this.session = undefined
+    if (this.active()) this.post({ type: 'conflicts', event: 'close' })
+  }
+  async list(focus = true, report = this.session?.report) {
+    if (!this.active() || this.disposed || this.handling) return
+    const generation = ++this.generation
+    if (focus) await this.ui.focus()
+    const snapshot = await conflictSnapshot(this.repo, this.known)
+    if (generation !== this.generation || !this.active() || this.disposed) return
+    const { op, operationKey, title, left, right, conflicts } = snapshot
+    if (this.activeOperation !== operationKey) {
+      this.known.clear()
+      snapshot.rows = snapshot.rows.filter((r) => r.code)
+      this.activeOperation = operationKey
+      report = undefined
+    }
+    if (!op && !conflicts.length && !this.known.size) {
+      this.closeList()
+      if (focus) this.notify('当前没有冲突', this.repo.root)
+      return
+    }
+    conflicts.forEach((name) => this.known.add(name))
+    const key = nonce()
+    this.session = { key, snapshot, report }
+    this.post({ type: 'conflicts', data: { key, op, title, left, right, rows: snapshot.rows, report } })
+  }
+  private dirty(name: string) {
+    return hasDirtyFile(
+      v.Uri.joinPath(this.source.rootUri, name).fsPath,
+      v.workspace.textDocuments
+        .filter((doc) => doc.isDirty && doc.uri.scheme === 'file')
+        .map((doc) => doc.uri.fsPath),
+    )
+  }
+  private async blocked(name: string) {
+    if (this.writing.has(name)) return '三栏正在写入'
+    if (this.drafts.has(name)) return '三栏有未应用草稿'
+    if (await this.dirty(name)) return '有未保存编辑'
+  }
+  async handleConflict(m: any) {
+    const session = this.session
+    if (!session || session.key !== m.key || !this.active()) return
+    if (m.op === 'close') return this.closeList()
+    if (this.handling || this.ui.busy) return
+    this.handling = true
+    this.generation++
+    const valid = () => this.session === session && this.active() && !this.disposed
+    let report = session.report
     try {
-      while (!this.disposed) {
-        const { op, conflicts, key: operationKey } = await this.repo.finishSnapshot()
-        if (!op && !conflicts.length) {
-          this.notify('当前没有冲突', this.repo.root)
-          return
-        }
-        conflicts.forEach((p) => this.known.add(p))
-        const items = [...this.known].map((path) => ({
-          label: (conflicts.includes(path) ? '$(warning) ' : '$(check) ') + path,
-          description: conflicts.includes(path) ? '待解决' : '已解决',
-          path,
-          action: 'file',
-        }))
-        const plan = op === 'cherry-pick' && !conflicts.length ? await this.repo.cherryPickPlan() : undefined
-        if (op) {
-          if (!conflicts.length)
-            items.unshift({
-              label: plan?.empty ? '跳过空提交 · ' + plan.commit.slice(0, 9) : operation[op],
-              description: plan?.empty ? '暂存区与 HEAD 相同，跳过本次优选并继续' : '提交已暂存的内容',
-              path: '',
-              action: 'continue',
-            })
-          items.push({ label: '中止 ' + op, description: '放弃本次操作', path: '', action: 'abort' })
-        }
-        const pick = await this.ui.pick(
-          '冲突文件 · ' + conflicts.length + ' 待解决',
-          items,
-          (x) => x.label.replace('$(warning)', '⚠').replace('$(check)', '✓') + ' · ' + x.description,
-          this.repo.root,
+      if (m.op === 'refresh') return
+      const old = session.snapshot
+      const current = await conflictSnapshot(this.repo, this.known)
+      if (!valid() || old.key !== current.key || old.left !== current.left || old.right !== current.right)
+        throw new StaleOperation()
+      const { op, conflicts } = current
+      if (m.op === 'abort' || m.op === 'continue') {
+        const abort = m.op === 'abort'
+        if (!op || (!abort && conflicts.length)) throw new StaleOperation()
+        const plan = op === 'cherry-pick' && !abort ? await this.repo.cherryPickPlan() : undefined
+        const label = abort
+          ? '中止 ' + op
+          : plan?.empty
+            ? '跳过空提交 ' + plan.commit.slice(0, 9)
+            : operation[op]
+        if (this.drafts.size || this.writing.size) throw Error('请先处理三栏草稿或等待写入完成')
+        const verifyAbort = abort
+          ? await prepareAbort(this.repo, current, (name) => this.dirty(name))
+          : undefined
+        if (!valid()) throw new StaleOperation()
+        if (
+          !(await this.confirm(
+            current.title +
+              ' · ' +
+              label +
+              '？' +
+              (abort
+                ? '将放弃本次冲突处理结果。'
+                : plan?.empty
+                  ? '暂存区与 HEAD 相同。'
+                  : '将继续操作并使用全部暂存改动。'),
+            label,
+          ))
         )
-        if (!pick) return
-        if (pick.action !== 'file') {
-          const log = this.currentLog()
-          if (!log || log.op !== op) throw new StaleOperation()
-          const abort = pick.action === 'abort'
-          if (!(await this.confirm(this.repo.root + ' · ' + pick.label + '？'))) continue
-          if (abort && !(await this.confirm('将丢弃本次冲突处理结果，确定中止？', '中止操作'))) continue
-          await this.run(
-            () => this.repo.finish(op, abort, plan, { key: operationKey, valid: () => this.valid(log) }),
-            pick.label,
-            op,
-            abort,
-          )
-          if (abort) for (const panel of this.editors.values()) panel.dispose()
           return
-        }
-        const name = pick.path
-        if (!conflicts.includes(name)) continue
-        const existing = this.editors.get(name)
-        if (existing) {
-          existing.reveal()
-          return
-        }
-        const ctrl = new AbortController()
-        const data = await conflict(this.repo, name, ctrl.signal)
-        const rebase = op === 'rebase'
-        const left = rebase ? '变基基线' : '本地',
-          right = rebase ? '重放提交' : '目标'
-        const choice = await this.ui.pick(
-          name,
-          [
-            '三栏合并…',
-            data.hasLeft ? '接受' + left + ' (Ours)' : '接受左侧删除',
-            data.hasRight ? '接受' + right + ' (Theirs)' : '接受右侧删除',
-          ],
-          String,
-          this.repo.root,
-        )
-        if (!choice) continue
-        if (this.disposed) return
-        const target = v.Uri.joinPath(this.source.rootUri, name).fsPath
-        const dirty = () =>
-          hasDirtyFile(
-            target,
-            v.workspace.textDocuments
-              .filter((doc) => doc.isDirty && doc.uri.scheme === 'file')
-              .map((doc) => doc.uri.fsPath),
-          )
-        if (choice !== '三栏合并…') {
-          const l = choice.includes('Ours') || choice.includes('左侧')
-          const text = data.selectedText(l ? 'left' : 'right')
-          if (
-            !(await this.confirm(
-              choice + (text === null ? '，将删除并暂存 ' : '，覆盖工作区并暂存 ') + name + '？',
-            ))
-          )
-            continue
-          await this.run(() => data.apply(text, dirty), choice, name)
-          continue
-        }
-        const panel = v.window.createWebviewPanel(
-          'jetgit.merge',
-          '合并 · ' + basename(name),
-          v.ViewColumn.Active,
-          { retainContextWhenHidden: true },
-        )
-        this.editors.set(name, panel)
-        let writing = false
-        const receiveMerge = async (msg: unknown) => {
-          if (!msg || typeof msg !== 'object' || !('type' in msg) || ctrl.signal.aborted) return
-          if (msg?.type === 'ready') {
-            await panel.webview.postMessage({
-              base: data.base,
-              left: data.left,
-              right: data.right,
-              hasLeft: data.hasLeft,
-              hasRight: data.hasRight,
-              blocks: data.blocks,
-              path: name,
-              rebase,
-              nonce: key,
-            })
-          } else if (
-            msg.type === 'apply' &&
-            'source' in msg &&
-            'text' in msg &&
-            typeof msg.text === 'string' &&
-            !writing
-          ) {
-            const source: unknown = msg.source
-            if (source !== 'manual' && source !== 'left' && source !== 'right') return
-            if (source !== 'manual' && msg.text !== data[source]) return
-            const text = source === 'manual' ? msg.text : data.selectedText(source)
-            writing = true
-            try {
-              const prompt =
-                text === null
-                  ? '将删除文件并暂存删除操作 '
-                  : text === ''
-                    ? '将保留空文件并暂存 '
-                    : '将中栏结果写入并暂存 '
-              if (!(await this.confirm(prompt + name + '？', text === null ? '删除并暂存' : '应用'))) return
-              if (ctrl.signal.aborted) return
-              await data.apply(text, dirty, source === 'manual')
-              this.notify('合并结果已暂存', name)
-              panel.dispose()
-              this.schedule()
-              await this.list()
-            } finally {
-              writing = false
-            }
-          }
-        }
-        const sub = panel.webview.onDidReceiveMessage(
-          (msg) =>
-            void receiveMerge(msg).catch((error) => {
-              this.notify('合并失败', diagnostic(error), 'failure')
-              showError(error)
+        if (abort && !(await this.confirm('确认丢弃本次冲突处理结果？', '中止操作'))) return
+        await this.run(
+          () =>
+            this.repo.finish(op, abort, plan, {
+              key: current.key,
+              verifyAbort,
+              valid: () => valid() && !this.drafts.size && !this.writing.size,
             }),
+          label,
+          op,
+          abort,
         )
-        panel.onDidDispose(() => {
-          ctrl.abort()
-          sub.dispose()
-          this.editors.delete(name)
-        })
-        const key = init(panel.webview, this.root, 'editor')
+        for (const name of this.editors.keys()) this.closeClean(name)
+        if (valid() && !(await this.repo.state()).conflicts.length) this.closeList()
         return
       }
+      if (m.op !== 'open' && m.op !== 'accept') return
+      const all = m.scope === 'all' && m.op === 'accept'
+      const paths = all
+        ? conflicts
+        : m.scope === 'selected' && Array.isArray(m.paths)
+          ? [...new Set<unknown>(m.paths)]
+          : []
+      if (!paths.length || paths.length > conflicts.length || (m.op === 'open' && paths.length !== 1)) return
+      const wanted = new Set(paths)
+      const rows = current.rows.filter((r) => r.code && wanted.has(r.path))
+      if (
+        rows.length !== paths.length ||
+        rows.some((r) => current.stamps.get(r.path) !== old.stamps.get(r.path))
+      )
+        throw new StaleOperation()
+      let side: unknown = m.side
+      if (m.op === 'open') {
+        side = await this.openFile(current, rows[0].path, valid)
+        if (!side) return
+      }
+      if (side !== 'left' && side !== 'right') return
+      const selected = side
+      const skip = new Map<string, string>()
+      for (const row of rows) {
+        const reason = row.blocked || (await this.blocked(row.path).catch(diagnostic))
+        if (reason) skip.set(row.path, reason)
+      }
+      const ready = rows.filter((r) => !skip.has(r.path))
+      const deletions = ready.filter((r) => removes(r, selected))
+      const records = ready.filter((r) => r.code === 'DD').length
+      const scope = all
+        ? '全部未解决文件（含搜索隐藏项）'
+        : rows.length === 1
+          ? JSON.stringify(rows[0].path)
+          : '所选未解决文件'
+      const action = records && records === ready.length ? '仅移除冲突记录' : '接受 ' + current[selected]
+      const info = [
+        scope + ' · 共 ' + rows.length + ' 个',
+        '保留并覆盖 ' +
+          (ready.length - deletions.length - records) +
+          ' · 删除 ' +
+          deletions.length +
+          ' · 仅移除记录 ' +
+          records +
+          ' · 跳过 ' +
+          skip.size,
+        ...deletions.slice(0, 5).map((r) => '删除 ' + JSON.stringify(r.path)),
+        ...(records ? ['双方均无该路径时保留现有工作区文件。'] : []),
+        ...(all ? ['仅处理冲突文件，自动合并的资源可能仍需检查。'] : []),
+      ].join('\n')
+      if (!valid()) return
+      if (
+        ready.length &&
+        !(await this.ui.ask({
+          root: this.repo.root,
+          title: action,
+          info,
+          label: '确认并暂存',
+          danger: !!(deletions.length || records),
+        }))
+      )
+        return
+      if (!valid()) return
+      const result = await resolveConflictBatch(
+        this.repo,
+        current,
+        rows.map((r) => r.path),
+        selected,
+        async (name) => skip.get(name) || (await this.blocked(name)),
+        valid,
+        this.failure,
+      )
+      const { succeeded, failed, skipped, pending, warnings } = result
+      for (const warning of warnings) this.backupWarning(warning)
+      for (const name of succeeded) this.closeClean(name)
+      const summary =
+        '成功 ' +
+        succeeded.length +
+        ' · 失败 ' +
+        failed.length +
+        ' · 跳过 ' +
+        skipped.length +
+        ' · 状态变化未执行 ' +
+        pending.length +
+        (warnings.length ? ' · 警告 ' + warnings.length : '')
+      report = [
+        summary,
+        ...warnings,
+        ...failed.map((x) => '失败 ' + x),
+        ...skipped.map((x) => '跳过 ' + x),
+        ...pending.map((x) => '未执行 ' + x),
+        ...succeeded.map((x) => '已暂存 ' + x),
+      ].join('\n')
+      this.notify(
+        summary,
+        report,
+        !warnings.length && succeeded.length === rows.length ? 'success' : 'warning',
+      )
+      this.schedule()
+    } catch (e) {
+      report = diagnostic(e)
+      throw e
     } finally {
-      this.prompt = false
+      this.handling = false
+      if (valid()) await this.list(false, report)
     }
+  }
+  private backupWarning(message: string) {
+    this.notify('已暂存，请检查备份', message, 'warning')
+    void v.window.showWarningMessage('JetGit · ' + message)
+  }
+  private closeClean(name: string) {
+    if (!this.drafts.has(name) && !this.writing.has(name))
+      void this.editors.get(name)?.webview.postMessage({ type: 'resolved' })
+  }
+  private async openFile(snapshot: ConflictSnapshot, name: string, valid: () => boolean) {
+    const existing = this.editors.get(name)
+    if (existing) {
+      existing.reveal()
+      return
+    }
+    const row = snapshot.rows.find((r) => r.path === name)!
+    if (row.blocked) throw Error(row.blocked)
+    const ctrl = new AbortController()
+    let data: Awaited<ReturnType<typeof conflict>>
+    try {
+      if (!['UU', 'AA'].includes(row.code))
+        throw Error(row.code === 'DD' ? '双方均无此路径' : '仅一侧存在，无法三栏合并')
+      data = await conflict(this.repo, name, ctrl.signal)
+    } catch (e) {
+      if (!valid()) return
+      const entries = snapshot.entries.get(name)!
+      const options = [
+        {
+          label: row.code === 'DD' ? '仅移除冲突记录' : '接受 ' + snapshot.left + ' · ' + row.left,
+          side: 'left',
+        },
+      ]
+      if (row.code !== 'DD')
+        options.push({ label: '接受 ' + snapshot.right + ' · ' + row.right, side: 'right' })
+      for (const n of entries.keys())
+        options.push({ label: '只读查看 ' + ['', '基线', snapshot.left, snapshot.right][n], side: String(n) })
+      const choice = await this.ui.pick(diagnostic(e) + ' · ' + name, options, (x) => x.label, this.repo.root)
+      if (!choice || !valid()) return
+      if (choice.side === 'left' || choice.side === 'right') return choice.side
+      const text = await previewStage(this.repo, entries.get(Number(choice.side))!.id)
+      if (valid()) await this.preview(name, text)
+      return
+    }
+    if (
+      !valid() ||
+      data.operationKey !== snapshot.operationKey ||
+      data.fingerprint !== snapshot.stamps.get(name)
+    )
+      throw new StaleOperation()
+    const panel = v.window.createWebviewPanel(
+      'jetgit.merge',
+      '合并 · ' + basename(name),
+      v.ViewColumn.Active,
+      { retainContextWhenHidden: true },
+    )
+    this.editors.set(name, panel)
+    let revision = 0
+    const receive = async (msg: any) => {
+      if (!msg || ctrl.signal.aborted) return
+      if (msg.type === 'ready')
+        return panel.webview.postMessage({
+          base: data.base,
+          left: data.left,
+          right: data.right,
+          hasLeft: data.hasLeft,
+          hasRight: data.hasRight,
+          blocks: data.blocks,
+          path: name,
+          rebase: snapshot.op === 'rebase',
+          nonce: key,
+          leftLabel: snapshot.left,
+          rightLabel: snapshot.right,
+        })
+      if (msg.type === 'draft' && typeof msg.dirty === 'boolean') {
+        revision++
+        if (msg.dirty) this.drafts.add(name)
+        else this.drafts.delete(name)
+        return
+      }
+      if (msg.type === 'closeClean' && !this.drafts.has(name) && !this.writing.has(name))
+        return panel.dispose()
+      if (msg.type !== 'apply' || typeof msg.text !== 'string' || this.writing.has(name)) return
+      const source: unknown = msg.source
+      if (source !== 'manual' && source !== 'left' && source !== 'right') return
+      if (source !== 'manual' && msg.text !== data[source]) return
+      const version = revision
+      this.writing.add(name)
+      try {
+        if (!this.active()) throw Error('请先切回对应仓库')
+        if (!(await this.confirm('将中栏结果写入并暂存 ' + name + '？', '应用'))) return
+        if (ctrl.signal.aborted || version !== revision || !this.active()) throw new StaleOperation()
+        const warning = await data.apply(
+          msg.text,
+          async () => (await this.dirty(name)) || version !== revision || !this.active(),
+          source === 'manual',
+          source === 'manual' ? undefined : source,
+        )
+        if (warning) this.backupWarning(warning)
+        else this.notify('合并结果已暂存', name)
+        if (version === revision) panel.dispose()
+        this.schedule()
+        if (this.active()) await this.list(false)
+      } finally {
+        this.writing.delete(name)
+        if (!ctrl.signal.aborted) void panel.webview.postMessage({ type: 'resume' })
+      }
+    }
+    const sub = panel.webview.onDidReceiveMessage((msg) => void receive(msg).catch(this.failure))
+    panel.onDidDispose(() => {
+      ctrl.abort()
+      sub.dispose()
+      this.editors.delete(name)
+      this.drafts.delete(name)
+    })
+    const key = init(panel.webview, this.root, 'editor')
   }
 }
 
@@ -521,6 +709,7 @@ export async function activate(context: v.ExtensionContext) {
   function select(w?: Workspace) {
     ui.close()
     endComparison()
+    selected?.closeList()
     selected = w
     focusId = ''
     openBranches = false
@@ -616,6 +805,7 @@ export async function activate(context: v.ExtensionContext) {
     comparison = undefined
   }
   function startComparison(w: Workspace, first: Ref, second: Ref) {
+    w.closeList()
     endComparison()
     const key = nonce()
     const refs = [first, second]
@@ -782,6 +972,9 @@ export async function activate(context: v.ExtensionContext) {
   }
   async function receive(m: any) {
     if (!m || typeof m.type !== 'string') return
+    // The log banner uses the current log token. Only overlay actions use a session key.
+    if (m.type === 'conflicts' && (m.key !== undefined || m.op !== undefined))
+      return selected?.handleConflict(m)
     if (m.type === 'prompt') return ui.receive(m)
     if (m.type === 'ready') {
       ui.ready()
@@ -928,6 +1121,7 @@ export async function activate(context: v.ExtensionContext) {
           if (view === panel) {
             endComparison()
             ui.close()
+            selected?.closeList()
             view = undefined
             read.abort()
             detailRead.abort()
@@ -962,6 +1156,22 @@ export async function activate(context: v.ExtensionContext) {
       () => (selected === w ? state : undefined),
       failure,
       notify,
+      (data) => {
+        if (selected === w) {
+          endComparison()
+          post(data)
+        }
+      },
+      () => selected === w,
+      async (name, text) => {
+        const uri = virtual(name, text)
+        try {
+          await v.window.showTextDocument(uri)
+        } catch (e) {
+          content.delete(uri.toString())
+          throw e
+        }
+      },
       api.git?.path,
     )
     work.set(r, w)

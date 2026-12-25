@@ -174,6 +174,8 @@ export function blocks(a: Edit[], b: Edit[], left: string, right: string) {
   return result
 }
 export type MergeData = {
+  leftLabel?: string
+  rightLabel?: string
   hasLeft?: boolean
   hasRight?: boolean
   base: string
@@ -196,6 +198,7 @@ export function isMergeData(value: unknown): value is MergeData {
     typeof d.base !== 'string' ||
     typeof d.left !== 'string' ||
     typeof d.right !== 'string' ||
+    [d.leftLabel, d.rightLabel].some((v) => v !== undefined && typeof v !== 'string') ||
     [d.rebase, d.hasLeft, d.hasRight].some((v) => v !== undefined && typeof v !== 'boolean') ||
     !Array.isArray(d.blocks) ||
     d.blocks.length > 3000
@@ -233,4 +236,22 @@ export type Prompt = {
   initial?: string
   options?: string[]
   push?: { local: string; remotes: string[]; remote: string; target: string }
+}
+
+export type ConflictRow = {
+  path: string
+  code: string
+  left: string
+  right: string
+  blocked?: string
+  result?: string
+}
+export type ConflictList = {
+  key: string
+  op: string
+  title: string
+  left: string
+  right: string
+  rows: ConflictRow[]
+  report?: string
 }

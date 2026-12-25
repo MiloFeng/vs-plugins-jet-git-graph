@@ -1,5 +1,19 @@
 # Changelog / 更新日志
 
+## 3.0.0 · 2026-12-22
+
+### English
+
+- Search the conflict list by path, review unresolved and resolved files separately, and accept one side for a selection or the entire unresolved group. The confirmation lists overwrites, deletions, record removals and skips.
+- Resolve binary and large files by choosing a side. When both sides deleted a path, removing the conflict record preserves any file that has since reappeared.
+- Protect unapplied three-way merge drafts and recheck files before staging or aborting. If an editor saves to the original file during replacement or deletion, JetGit checks for late changes and reports the backup location or recovery failure.
+
+### 简体中文
+
+- 冲突列表按未解决和已解决分组，支持按路径搜索、多选和整组接受一侧。暂存前可核对覆盖、删除、仅移除记录和跳过的数量。
+- 二进制文件和超出三栏编辑上限的大文件可直接接受一侧。双方均已删除该路径时，仅移除冲突记录，保留工作区重新出现的文件。
+- 保护未应用的三栏草稿，暂存或中止前复查文件状态。覆盖或删除期间，若外部编辑器仍向原文件写入，JetGit 会检查迟到的保存并提示备份位置或恢复失败原因。
+
 ## 2.0.0 · 2026-12-21
 
 ### English

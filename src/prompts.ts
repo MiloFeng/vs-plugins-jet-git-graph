@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { gitDiagnostic } from './git'
+import { gitDiagnostic, RecoveryError } from './git'
 import type { Prompt } from './model'
 
 type Send = (data: object) => void
 type Handle = (message: any, send: Send) => Promise<string | undefined>
-export const diagnostic = (e: unknown) => gitDiagnostic(e instanceof Error ? e.message : String(e))
+export const diagnostic = (e: unknown) =>
+  e instanceof RecoveryError ? e.message : gitDiagnostic(e instanceof Error ? e.message : String(e))
 
 // One host-owned continuation at a time. A response can never supply a repository,
 // operation, ref or confirmation callback. Each confirmation has a fresh key.
@@ -12,7 +13,7 @@ export class Prompts {
   private pending?: { key: string; finish: (value?: string) => void; handle: Handle; open: () => void }
   constructor(
     private send: Send,
-    private focus: () => Promise<void>,
+    readonly focus: () => Promise<void>,
   ) {}
   get busy() {
     return !!this.pending

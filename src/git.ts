@@ -1,8 +1,20 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
-import { blocks, edits, lines, Commit, Details, FileChange, Overview, Ref, Operation } from './model'
+import {
+  ConflictRow,
+  blocks,
+  edits,
+  lines,
+  Commit,
+  Details,
+  FileChange,
+  Overview,
+  Ref,
+  Operation,
+} from './model'
 
 export function hash(s: string) {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s)) throw Error('无效修订号')
@@ -15,7 +27,8 @@ export function safePath(root: string, p: string) {
     p.includes('\\') ||
     path.isAbsolute(p) ||
     p.split('/').some((n) => !n || n === '.' || n === '..' || /^(?:\.git|git~1)[\s.]*(?::|$)/i.test(n)) ||
-    (process.platform === 'win32' && p.includes(':')) ||
+    (process.platform === 'win32' &&
+      p.split('/').some((part) => /[:. ]$|:|^(?:con|aux|prn|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) ||
     /^[a-z]:/i.test(p)
   )
     throw Error('文件路径无效')
@@ -37,16 +50,18 @@ export async function hasDirtyFile(target: string, dirtyPaths: string[]) {
   if (!dirtyPaths.length) return false
   const key = (file: string) =>
     process.platform === 'win32' || process.platform === 'darwin' ? file.toLowerCase() : file
-  const canonical = key(await fs.realpath(target))
-  for (const file of dirtyPaths) {
-    if (key(file) === key(target) || key(file) === canonical) return true
+  async function canonical(file: string): Promise<string> {
     try {
-      if (key(await fs.realpath(file)) === canonical) return true
-    } catch (error) {
-      // An unrelated document may have been deleted externally.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      return key(await fs.realpath(file))
+    } catch (e) {
+      const parent = path.dirname(file)
+      if (!missing(e) || parent === file) throw e
+      return path.join(await canonical(parent), key(path.basename(file)))
     }
   }
+  const resolved = await canonical(target)
+  for (const file of dirtyPaths)
+    if (key(file) === key(target) || (await canonical(file)) === resolved) return true
   return false
 }
 function decode(b: Buffer) {
@@ -100,6 +115,7 @@ export class Repo {
     signal?: AbortSignal,
     allowed: number[] = [],
     maxBuffer = 16 * 1024 * 1024,
+    indexFile?: string,
   ): Promise<Buffer> {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -126,6 +142,7 @@ export class Repo {
     for (const key of Object.keys(env)) {
       if (/^GIT_(?:TRACE.*|CURL_VERBOSE)$/i.test(key)) delete env[key]
     }
+    if (indexFile) env.GIT_INDEX_FILE = indexFile
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted()
       this.lifetime.signal.throwIfAborted()
@@ -145,6 +162,8 @@ export class Repo {
           if (!err || (typeof err.code === 'number' && allowed.includes(err.code))) resolve(out)
           else if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && maxBuffer === 2_000_000)
             reject(Error('文件过大，单侧 Diff 上限为 2 MB'))
+          else if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && maxBuffer === limit)
+            reject(Error('文件过大，单侧接受上限为 32 MB'))
           else reject(Error(gitDiagnostic(stderr.toString() || err.message)))
         },
       )
@@ -587,7 +606,7 @@ export class Repo {
   }
   // HEAD alone cannot distinguish consecutive merges into the same branch.
   // Include the marker's identity even when the same operation is restarted.
-  async finishSnapshot() {
+  async finishSnapshot(ownLock = false) {
     const [state, dir, head, current] = await Promise.all([
       this.state(),
       this.dir(),
@@ -598,6 +617,12 @@ export class Repo {
       state.op === 'rebase'
         ? [
             'REBASE_HEAD',
+            'rebase-merge/orig-head',
+            'rebase-merge/onto',
+            'rebase-merge/head-name',
+            'rebase-apply/orig-head',
+            'rebase-apply/onto',
+            'rebase-apply/head-name',
             'rebase-merge',
             'rebase-merge/msgnum',
             'rebase-merge/stopped-sha',
@@ -608,9 +633,9 @@ export class Repo {
         : state.op === 'merge'
           ? ['MERGE_HEAD']
           : state.op === 'cherry-pick'
-            ? ['CHERRY_PICK_HEAD', 'sequencer/todo']
+            ? ['CHERRY_PICK_HEAD', 'sequencer/head', 'sequencer/todo']
             : state.op === 'revert'
-              ? ['REVERT_HEAD', 'sequencer/todo']
+              ? ['REVERT_HEAD', 'sequencer/head', 'sequencer/todo']
               : []
     const identity = await Promise.all(
       markers.map(async (name) => {
@@ -626,16 +651,30 @@ export class Repo {
         }
       }),
     )
-    if (state.op && (!identity.some(Boolean) || (await fs.readdir(dir)).includes('index.lock')))
+    if ((state.op && !identity.some(Boolean)) || (!ownLock && (await fs.readdir(dir)).includes('index.lock')))
       throw new StaleOperation()
-    return { ...state, key: JSON.stringify([head, current, state, identity]) }
+    const operationKey = digest(JSON.stringify([head, current, state.op, identity]))
+    const index = await this.indexFingerprint()
+    const marker = (name: string) => identity.find((row) => row?.[0] === name)?.[3].trim() ?? ''
+    return {
+      ...state,
+      dir,
+      operationKey,
+      marker,
+      current: current.trim().replace(/^refs\/heads\//, '') || head.slice(0, 9),
+      index,
+      key: operationKey + index,
+    }
+  }
+  async indexFingerprint(indexFile?: string) {
+    return digest(await this.raw(['ls-files', '--stage', '-z', '--'], undefined, [], undefined, indexFile))
   }
 
   async finish(
     op: string,
     abort: boolean,
     expected?: PickPlan,
-    guard?: { key: string; valid: () => boolean },
+    guard?: { key: string; valid: () => boolean; verifyAbort?: () => Promise<void> },
   ) {
     return this.exclusive(async () => {
       const now = await this.state()
@@ -660,6 +699,10 @@ export class Repo {
       }
       if (guard && ((await this.finishSnapshot()).key !== guard.key || !guard.valid()))
         throw new StaleOperation()
+      if (abort && guard?.verifyAbort) {
+        await guard.verifyAbort()
+        if (!guard.valid()) throw new StaleOperation()
+      }
       await this.git([now.op, flag])
     })
   }
@@ -681,15 +724,16 @@ async function snapshot(root: string, name: string) {
   }
 }
 export async function conflict(repo: Repo, name: string, signal?: AbortSignal) {
-  const original = await snapshot(repo.root, name)
+  const context = await repo.finishSnapshot()
   const stages = (await repo.stages(signal)).get(name)
-  if (!stages || [...stages.values()].some((s) => !['100644', '100755'].includes(s.mode)))
-    throw Error('不支持的文件类型或冲突已解决')
+  if (!stages || unsupported(stages)) throw Error('仅支持普通文本文件，或冲突已解决')
+  const original = await inspectFile(repo.root, name)
+  if (!original.exists) throw Error('工作区文件缺失，可直接接受一侧或查看版本')
+  if (original.size > 4_000_000) throw Error('工作区文件超过 4 MB')
   const get = async (n: number) => {
     const stage = stages.get(n)
     if (!stage) return ''
-    const b = await repo.raw(['cat-file', 'blob', stage.id], signal)
-    if (b.length > 2_000_000) throw Error('文件过大，请使用原生编辑器')
+    const b = await repo.raw(['cat-file', 'blob', stage.id], signal, [], 2_000_000)
     const text = decode(b)
     if (/\r(?!\n)/.test(text)) throw Error('冲突文件含孤立 CR，请使用 VS Code 原生编辑器处理')
     return text
@@ -725,7 +769,7 @@ export async function conflict(repo: Repo, name: string, signal?: AbortSignal) {
     ? [{ from: 0, to: lines(base).length, left: whole(left), right: whole(right), kind: 'both' as const }]
     : blocks(a, b, left, right)
   if (chunks.length > 3000) throw Error('变更块过多，请使用原生编辑器')
-  decode(original.bytes)
+  if (/\r(?!\n)/.test(decode(await fs.readFile(original.file)))) throw Error('工作区文件含孤立 CR')
   // The conflict file can contain three different EOL styles. Let Git
   // materialize the selected blob using the path's checkout rules instead.
   const checkout = async (stage: number) => {
@@ -733,12 +777,7 @@ export async function conflict(repo: Repo, name: string, signal?: AbortSignal) {
     if (!entry) throw Error('所选版本不存在，请重新打开冲突列表')
     return decode(await repo.raw(['cat-file', '--filters', '--path=' + name, entry.id], signal))
   }
-  const worktreeText = async (text: string, custom: boolean) => {
-    if (!custom) {
-      if (stages.has(2) && text === left) return checkout(2)
-      if (stages.has(3) && text === right) return checkout(3)
-      return text
-    }
+  const worktreeText = async (text: string) => {
     if (!text.includes('\n')) return text
 
     // For an edited result use the local checkout, or the incoming file
@@ -755,8 +794,10 @@ export async function conflict(repo: Repo, name: string, signal?: AbortSignal) {
     }
     return eol === '\r\n' ? text.replace(/\r?\n/g, '\r\n') : text
   }
-  const fingerprint = JSON.stringify([...stages])
+  const expected = fingerprint(stages, original)
   return {
+    operationKey: context.operationKey,
+    fingerprint: expected,
     base,
     left,
     right,
@@ -767,37 +808,563 @@ export async function conflict(repo: Repo, name: string, signal?: AbortSignal) {
       if (side === 'left') return stages.has(2) ? left : null
       return stages.has(3) ? right : null
     },
-    async apply(text: string | null, dirty: () => boolean | Promise<boolean>, custom = false) {
+    async apply(text: string | null, dirty: Dirty, custom = false, selected?: Side) {
       return repo.exclusive(async () => {
         if (text === null && stages.has(2) && stages.has(3)) throw Error('禁止删除双方均存在的文件')
-        const temp = path.join(path.dirname(original.file), '.jetgit-' + randomUUID())
-        const check = async () => {
-          const current = await snapshot(repo.root, name)
-          if ((await dirty()) || original.stamp !== current.stamp || !original.bytes.equals(current.bytes))
-            throw Error('文件已在外部修改或有未保存编辑，请重新打开')
-        }
-        await check()
-        try {
-          if (text !== null) {
-            if (text.includes('\0') || text.length > 8_000_000) throw Error('合并结果无效')
-            const content = await worktreeText(text, custom)
-            await fs.writeFile(temp, content, { flag: 'wx', mode: original.mode })
-          }
-          if (fingerprint !== JSON.stringify([...((await repo.stages(signal)).get(name) ?? [])]))
-            throw Error('暂存区已更新，请重新打开')
-          await check()
-          signal?.throwIfAborted()
-          if (text === null) await fs.unlink(original.file)
-          else await fs.rename(temp, original.file)
-          try {
-            await repo.git(['add', '--', name], signal)
-          } catch (e) {
-            throw Error('工作区已更新，暂存失败。请检查文件后从源代码管理暂存。' + String(e))
-          }
-        } finally {
-          await fs.unlink(temp).catch(() => {})
-        }
+        if (text !== null && (text.includes('\0') || text.length > 8_000_000)) throw Error('合并结果无效')
+        const side =
+          selected ??
+          (!custom && text !== null
+            ? stages.has(2) && text === left
+              ? 'left'
+              : stages.has(3) && text === right
+                ? 'right'
+                : undefined
+            : undefined)
+        const manual = !side && text !== null ? Buffer.from(await worktreeText(text)) : undefined
+        const result = await resolveOne(
+          repo,
+          context.operationKey,
+          undefined,
+          name,
+          expected,
+          side,
+          dirty,
+          manual,
+          signal,
+        )
+        return result.warning
       })
     },
   }
+}
+
+type Side = 'left' | 'right'
+type Dirty = () => boolean | Promise<boolean>
+type Stages = Map<number, { mode: string; id: string }>
+const limit = 32 * 1024 * 1024
+const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT'
+const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
+const unsupported = (stages: Stages) => {
+  for (const { mode } of stages.values()) {
+    if (mode === '160000') return '子模块，请在源代码管理中处理'
+    if (mode === '120000') return '符号链接，请在源代码管理中处理'
+    if (!['100644', '100755'].includes(mode)) return '不支持的文件类型'
+  }
+}
+
+// Aborting can affect already resolved files, cleanly merged paths and earlier
+// commits in a sequence. A stage fingerprint alone misses saves to these files.
+export async function prepareAbort(
+  repo: Repo,
+  state: ConflictSnapshot,
+  dirty: (name: string) => Promise<boolean>,
+) {
+  const paths = new Set(state.rows.map((row) => row.path))
+  const original =
+    state.marker('rebase-merge/orig-head') ||
+    state.marker('rebase-apply/orig-head') ||
+    state.marker('sequencer/head')
+  if (original) {
+    const changed = await repo.git([
+      'diff',
+      '--name-only',
+      '-z',
+      '--no-renames',
+      '--no-ext-diff',
+      hash(original),
+      'HEAD',
+      '--',
+    ])
+    for (const name of splitZ(changed)) paths.add(name)
+  }
+  const capture = async () => {
+    const status = await repo.raw(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=no'])
+    const names = new Set(paths)
+    for (const line of splitZ(new TextDecoder('utf8', { fatal: true }).decode(status)))
+      names.add(line.slice(3))
+    for (const name of names) {
+      if (await dirty(name)) throw Error(name + ' 有未保存编辑，请处理后重新确认')
+    }
+    if ((await repo.finishSnapshot()).key !== state.key) throw new StaleOperation()
+    const stamps = []
+    for (const name of names) {
+      const stat = await worktreeStat(repo.root, name, false)
+      stamps.push([name, stat ? fileStamp(stat) : 'missing'])
+    }
+    return digest(JSON.stringify(stamps))
+  }
+  const before = await capture()
+  return async () => {
+    if ((await capture()) !== before) throw new StaleOperation()
+  }
+}
+
+// A rename changes ctime. The other attributes and content must still match.
+function fileIdentity(stat: BigIntStats) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.mode].join('/')
+}
+function fileStamp(stat: BigIntStats) {
+  return fileIdentity(stat) + '/' + stat.ctimeNs
+}
+async function matchesMovedFile(file: string, identity: string, expected: string) {
+  const stat = await fs.lstat(file, { bigint: true })
+  return (
+    stat.isFile() &&
+    stat.nlink === 1n &&
+    fileIdentity(stat) === identity &&
+    digest(await fs.readFile(file)) === expected
+  )
+}
+
+// Walk one component at a time. Never create a directory through an existing link.
+async function worktreeStat(root: string, name: string, create: boolean) {
+  const file = safePath(root, name)
+  const parts = name.split('/')
+  let dir = root
+  const canonical = await fs.realpath(root)
+  for (const part of parts.slice(0, -1)) {
+    dir = path.join(dir, part)
+    if (create)
+      await fs.mkdir(dir).catch((e) => {
+        if (e.code !== 'EEXIST') throw e
+      })
+    const stat = await fs.lstat(dir).catch((e) => {
+      if (!missing(e)) throw e
+    })
+    if (!stat) return
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('拒绝通过符号链接或非目录写入')
+    if ((await fs.realpath(dir)) !== path.join(canonical, path.relative(root, dir)))
+      throw Error('目录路径已变化')
+  }
+  return fs.lstat(file, { bigint: true }).catch((e) => {
+    if (!missing(e)) throw e
+  })
+}
+async function inspectFile(root: string, name: string, create = false) {
+  const file = safePath(root, name)
+  const stat = await worktreeStat(root, name, create)
+  if (!stat) return { file, exists: false as const, stamp: 'missing', identity: '', size: 0, mode: 0 }
+  if (!stat.isFile() || stat.nlink !== 1n) throw Error('拒绝覆盖目录、符号链接或硬链接')
+  if (stat.size > BigInt(limit)) throw Error('工作区文件超过 32 MB')
+  if (process.platform !== 'linux' && (await fs.realpath(file)) !== path.join(await fs.realpath(root), name))
+    throw Error('文件路径大小写不匹配')
+  return {
+    file,
+    exists: true as const,
+    size: Number(stat.size),
+    mode: Number(stat.mode) & 0o777,
+    stamp: fileStamp(stat),
+    identity: fileIdentity(stat),
+  }
+}
+function fingerprint(stages: Stages, file: Awaited<ReturnType<typeof inspectFile>>) {
+  return digest(JSON.stringify([[...stages], file.stamp]))
+}
+const codes = ['', 'DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']
+export function conflictCode(stages: Stages) {
+  return codes[Number(stages.has(1)) + 2 * Number(stages.has(2)) + 4 * Number(stages.has(3))]
+}
+export function removes(row: ConflictRow, side: Side) {
+  return (side === 'left' ? ['DU', 'UA'] : ['UD', 'AU']).includes(row.code)
+}
+type Context = Awaited<ReturnType<Repo['finishSnapshot']>>
+async function labels(repo: Repo, state: Context) {
+  const { op, current, marker } = state
+  const left = '当前分支 · ' + current
+  const refName = async (id: string) => {
+    if (!id) return '未知'
+    const refs = (
+      await repo.git([
+        'for-each-ref',
+        '--points-at=' + hash(id),
+        '--format=%(refname:short)',
+        'refs/heads',
+        'refs/remotes',
+        'refs/tags',
+      ])
+    )
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+    if (refs.length > 1 && op === 'merge') {
+      // A message can disambiguate refs pointing at MERGE_HEAD, never supply a new ref.
+      const message = path.join(state.dir, 'MERGE_MSG')
+      if ((await fs.lstat(message).catch(() => undefined))?.isFile()) {
+        const title = (await fs.readFile(message, 'utf8')).split('\n', 1)[0]
+        const matches = refs.filter((ref) => title.includes("'" + ref + "'"))
+        if (matches.length === 1) return matches[0]
+      }
+    }
+    return refs.length === 1 ? refs[0] : id.slice(0, 9)
+  }
+  if (op === 'merge') {
+    const source = (await Promise.all(marker('MERGE_HEAD').split('\n').map(refName))).join('、')
+    return {
+      title: '将 ' + source + ' 合并到 ' + current,
+      left: '您的更改 · ' + current,
+      right: '他人的更改 · ' + source,
+    }
+  }
+  if (op === 'rebase') {
+    const get = (name: string) => marker('rebase-merge/' + name) || marker('rebase-apply/' + name)
+    const head = get('head-name').replace(/^refs\/heads\//, '')
+    const commit = (marker('REBASE_HEAD') || get('stopped-sha') || get('original-commit')).slice(0, 9)
+    const onto = await refName(get('onto'))
+    return {
+      title: '将 ' + head + ' 变基到 ' + onto,
+      left: '变基基线 · ' + onto,
+      right: '重放提交 · ' + head + ' ' + commit,
+    }
+  }
+  if (op === 'cherry-pick' || op === 'revert') {
+    const right =
+      (op === 'revert' ? '还原提交 · ' : '优选提交 · ') +
+      marker(op === 'revert' ? 'REVERT_HEAD' : 'CHERRY_PICK_HEAD').slice(0, 9)
+    return { title: current + ' · ' + right, left, right }
+  }
+  return { title: '处理冲突', left, right: '合并来源' }
+}
+export async function conflictSnapshot(repo: Repo, known: Iterable<string> = []) {
+  const state = await repo.finishSnapshot()
+  const [entries, status, caption] = await Promise.all([
+    repo.stages(),
+    repo.git(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=no']),
+    labels(repo, state),
+  ])
+  const rows: ConflictRow[] = []
+  const stamps = new Map<string, string>()
+  for (const [name, stages] of entries) {
+    const code = conflictCode(stages)
+    const label = (n: number) =>
+      stages.has(n) ? (stages.has(1) ? '已修改' : '已新增') : stages.has(1) ? '已删除' : '无对应文件'
+    let blocked = unsupported(stages)
+    if (!blocked)
+      try {
+        const file = await inspectFile(repo.root, name)
+        stamps.set(name, fingerprint(stages, file))
+      } catch (e) {
+        blocked = gitDiagnostic(String(e))
+      }
+    rows.push({ path: name, code, left: label(2), right: label(3), blocked })
+  }
+  const changes = new Map(splitZ(status).map((line) => [line.slice(3), line.slice(0, 2)]))
+  const resolved = [...known].filter((name) => !entries.has(name))
+  const tracked = new Set(resolved.length ? splitZ(await repo.git(['ls-files', '--cached', '-z', '--'])) : [])
+  for (const name of resolved) {
+    const [x, y] = changes.get(name) ?? '  '
+    let extra = y !== ' '
+    if (!extra && (x === ' ' || x === 'D')) {
+      try {
+        const file = await inspectFile(repo.root, name)
+        if (file.exists) extra = x === 'D' || !tracked.has(name)
+      } catch {
+        extra = true
+      }
+    }
+    const outcome: Record<string, string> = {
+      A: '已新增',
+      M: '已修改',
+      D: '已删除',
+      T: '类型变更',
+      ' ': '与当前版本一致',
+    }
+    rows.push({
+      path: name,
+      code: '',
+      left: '',
+      right: '',
+      result: (outcome[x] || '已暂存') + (extra ? ' · 另有未暂存更改' : ''),
+    })
+  }
+  if ((await repo.finishSnapshot()).key !== state.key) throw new StaleOperation()
+  return { ...caption, ...state, rows, stamps, entries }
+}
+export type ConflictSnapshot = Awaited<ReturnType<typeof conflictSnapshot>>
+export async function previewStage(repo: Repo, id: string) {
+  const bytes = await repo.raw(['cat-file', 'blob', hash(id)], undefined, [], 2_000_000)
+  return decode(bytes)
+}
+
+class AppliedFailure extends Error {}
+
+// Keep local recovery paths intact, independent of the lifetime of the list.
+export class RecoveryError extends AppliedFailure {
+  constructor(name: string, backup?: string, other?: string) {
+    super(
+      '暂存失败，无法安全恢复 ' +
+        name +
+        '。' +
+        (backup ? '原文件备份位于 ' + backup : '原路径不存在') +
+        (other ? '。另一个版本保存在 ' + other : '') +
+        '。请检查工作区后手动恢复。',
+    )
+  }
+}
+
+// The index is already live. Cleanup must never enter the rollback path.
+// A writer with the original descriptor can still change the moved inode.
+async function cleanPublishedBackup(name: string, backup: string, identity: string, originalDigest: string) {
+  const saved = name + ' 已暂存，检测到外部编辑器的额外保存。该内容未暂存，请检查备份 ' + backup
+  let removed = false
+  try {
+    if (!(await matchesMovedFile(backup, identity, originalDigest))) return saved
+    // Keep a reader across unlink so a save racing the unlink itself can
+    // still be copied out even if the last directory entry is gone.
+    const reader = await fs.open(backup, 'r')
+    try {
+      const stat = await reader.stat({ bigint: true })
+      if (!stat.isFile() || stat.nlink !== 1n || fileIdentity(stat) !== identity) return saved
+      await fs.unlink(backup)
+      removed = true
+      if (fileIdentity(await reader.stat({ bigint: true })) !== identity) {
+        await fs.writeFile(backup, reader.createReadStream({ start: 0, autoClose: false }), {
+          flag: 'wx',
+          mode: 0o600,
+        })
+        return saved
+      }
+    } finally {
+      await reader.close()
+    }
+  } catch {
+    return (
+      name +
+      ' 已暂存，' +
+      (removed
+        ? '无法确认外部保存是否已保留，请立即检查编辑器及备份路径 '
+        : '无法核验或清理原文件，请检查备份路径 ') +
+      backup
+    )
+  }
+}
+
+// Prepare and inspect the replacement index under Git's normal lock. No clean
+// filter or core.fileMode setting can rewrite an explicitly chosen stage.
+async function resolveOne(
+  repo: Repo,
+  operationKey: string,
+  index: string | undefined,
+  name: string,
+  expected: string,
+  side: Side | undefined,
+  dirty: Dirty,
+  manual?: Buffer,
+  signal?: AbortSignal,
+) {
+  const state = await repo.finishSnapshot()
+  if (state.operationKey !== operationKey || (index && state.index !== index)) throw new StaleOperation()
+  const stages = (await repo.stages()).get(name)
+  if (!stages || unsupported(stages)) throw Error('暂存区已更新，请重新打开')
+  const code = conflictCode(stages)
+  const recordOnly = code === 'DD'
+  const entry = side && stages.get(side === 'left' ? 2 : 3)
+  if (!entry && !manual && stages.has(2) && stages.has(3)) throw Error('禁止删除双方均存在的文件')
+  if (recordOnly && manual) throw Error('双方均无该路径，只能移除冲突记录')
+  const check = async (create = false) => {
+    if (await dirty()) throw Error('文件有未保存编辑，请重新打开')
+    const file = await inspectFile(repo.root, name, create)
+    if (fingerprint(stages, file) !== expected) throw Error('文件已在外部修改或有未保存编辑，请重新打开')
+    signal?.throwIfAborted()
+    return file
+  }
+  const original = await check()
+  const content =
+    manual ??
+    (entry
+      ? await repo.raw(['cat-file', '--filters', '--path=' + name, entry.id], signal, [], limit)
+      : undefined)
+  const file = original.file
+  const token = '.jetgit-' + randomUUID()
+  const temp = path.join(path.dirname(file), token)
+  const backup = path.join(state.dir, token)
+  const live = path.join(state.dir, 'index')
+  const lock = live + '.lock'
+  let locked = false,
+    created = false,
+    saved = false,
+    changed = false
+  let next: string
+  let written: string | undefined
+  let installed = ''
+  let originalDigest = ''
+  try {
+    let target = entry
+    if (content) {
+      await check(true)
+      const mode = entry ? (entry.mode === '100755' ? 0o755 : 0o644) : original.mode
+      await fs.writeFile(temp, content, { flag: 'wx', mode })
+      created = true
+      await fs.chmod(temp, mode)
+      if (manual) {
+        const id = hash((await repo.git(['hash-object', '-w', '--path=' + name, '--', temp], signal)).trim())
+        target = {
+          id,
+          mode:
+            process.platform === 'win32'
+              ? (stages.get(2) ?? stages.get(3))!.mode
+              : original.mode & 0o111
+                ? '100755'
+                : '100644',
+        }
+      }
+    }
+    await fs.copyFile(live, lock, fs.constants.COPYFILE_EXCL).catch((e) => {
+      if (e.code === 'EEXIST') throw new StaleOperation()
+      throw e
+    })
+    locked = true
+    if ((await repo.indexFingerprint(lock)) !== state.index) throw new StaleOperation()
+    const args = target
+      ? ['update-index', '--add', '--cacheinfo', target.mode, target.id, name]
+      : ['update-index', '--force-remove', '--', name]
+    await repo.raw(args, signal, [], undefined, lock)
+    const actual = await repo.raw(['ls-files', '--stage', '-z', '--', name], signal, [], undefined, lock)
+    if (actual.toString() !== (target ? target.mode + ' ' + target.id + ' 0\t' + name + '\0' : ''))
+      throw Error('暂存版本或文件模式校验失败')
+    next = await repo.indexFingerprint(lock)
+    if (!recordOnly && original.exists) {
+      await check()
+      originalDigest = digest(await fs.readFile(file))
+    }
+    if ((await repo.finishSnapshot(true)).key !== state.key) throw new StaleOperation()
+    await check()
+    if (!recordOnly && original.exists) {
+      // Move the actual occupant, including any editor replacement after check().
+      // Never overwrite a new arrival when installing or restoring a version.
+      await fs.rename(file, backup).catch((e) => {
+        if (e.code === 'EXDEV') throw Error('工作区与 Git 目录跨卷，无法安全移动原文件，请使用源代码管理处理')
+        throw e
+      })
+      saved = changed = true
+      written = 'missing'
+      if (!(await matchesMovedFile(backup, original.identity, originalDigest)))
+        throw Error('文件已在外部修改，请重新确认')
+    }
+    if (!recordOnly && content) {
+      if ((await inspectFile(repo.root, name)).exists) throw Error('工作区已被外部修改')
+      await fs.link(temp, file)
+      changed = true
+      await fs.unlink(temp)
+      created = false
+      const current = await inspectFile(repo.root, name)
+      if (!current.exists || !content.equals(await fs.readFile(file))) throw Error('工作区已被外部修改')
+      written = current.stamp
+      installed = current.identity
+    }
+    if (target) {
+      // --cacheinfo leaves an empty stat cache. Refresh it without re-adding
+      // the file. -q allows other dirty paths while --unmerged permits later conflicts.
+      await repo.raw(['update-index', '-q', '--unmerged', '--refresh'], signal, [], undefined, lock)
+      if ((await repo.indexFingerprint(lock)) !== next) throw Error('刷新后暂存内容变化')
+    }
+    if ((await repo.finishSnapshot(true)).key !== state.key) throw new StaleOperation()
+    if (await dirty()) throw Error('文件有未保存编辑，请重新确认')
+    if (saved && !(await matchesMovedFile(backup, original.identity, originalDigest)))
+      throw Error('原文件已在外部修改，请重新确认')
+    if ((await inspectFile(repo.root, name)).stamp !== (written ?? original.stamp))
+      throw Error('工作区已修改或有未保存编辑')
+    signal?.throwIfAborted()
+    await fs.rename(lock, live)
+    locked = false
+  } catch (e) {
+    if (changed) {
+      let displaced = false
+      try {
+        if (!written || (await inspectFile(repo.root, name)).stamp !== written) throw Error()
+        if (written !== 'missing') {
+          // Check the actual file moved out during rollback as well. If an
+          // editor won this race, put its version back and retain the backup.
+          await fs.rename(file, temp)
+          displaced = true
+          if (!content || !(await matchesMovedFile(temp, installed, digest(content)))) {
+            await fs.link(temp, file)
+            displaced = false
+            created = true
+            throw Error()
+          }
+          displaced = false
+          created = true
+        }
+        if (saved) {
+          if ((await inspectFile(repo.root, name)).exists || !(await fs.lstat(backup)).isFile()) throw Error()
+          await fs.link(backup, file)
+          await fs.unlink(backup).catch(() => {})
+        }
+      } catch {
+        throw new RecoveryError(name, saved ? backup : undefined, displaced ? temp : undefined)
+      }
+      throw new AppliedFailure('暂存失败，已恢复原工作区文件 · ' + String(e))
+    }
+    throw e
+  } finally {
+    if (locked) await fs.unlink(lock).catch(() => {})
+    if (created) await fs.unlink(temp).catch(() => {})
+  }
+  const warning = saved
+    ? await cleanPublishedBackup(name, backup, original.identity, originalDigest)
+    : undefined
+  return { index: next, warning }
+}
+
+export async function resolveConflictBatch(
+  repo: Repo,
+  snapshot: ConflictSnapshot,
+  paths: string[],
+  side: Side,
+  blocked: (name: string) => Promise<string | undefined>,
+  valid: () => boolean,
+  onRecoveryFailure?: (error: RecoveryError) => void,
+) {
+  return repo.exclusive(async () => {
+    const succeeded: string[] = [],
+      failed: string[] = [],
+      skipped: string[] = [],
+      pending: string[] = [],
+      warnings: string[] = []
+    let index = snapshot.index
+    const names = [...new Set(paths)]
+    for (const [i, name] of names.entries()) {
+      try {
+        if (!valid()) throw new StaleOperation()
+        const stamp = snapshot.stamps.get(name)
+        const reason = await blocked(name)
+        if (reason || !stamp) {
+          skipped.push(name + ' · ' + (reason || '路径或文件类型不支持'))
+          continue
+        }
+        const result = await resolveOne(
+          repo,
+          snapshot.operationKey,
+          index,
+          name,
+          stamp,
+          side,
+          async () => !!(await blocked(name)) || !valid(),
+        )
+        index = result.index
+        if (result.warning) warnings.push(result.warning)
+        succeeded.push(name)
+      } catch (e) {
+        // A closed view cannot undo a write. Account for this attempt before
+        // marking the remaining paths as unexecuted.
+        if (e instanceof RecoveryError) {
+          failed.push(e.message)
+          onRecoveryFailure?.(e)
+        } else if (e instanceof StaleOperation || (!valid() && !(e instanceof AppliedFailure))) {
+          pending.push(...names.slice(i))
+          break
+        } else {
+          failed.push(
+            name + ' · ' + (missing(e) ? '工作区路径已变化，请刷新后重试' : gitDiagnostic(String(e))),
+          )
+        }
+        if (!valid()) {
+          pending.push(...names.slice(i + 1))
+          break
+        }
+      }
+    }
+    return { succeeded, failed, skipped, pending, warnings }
+  })
 }

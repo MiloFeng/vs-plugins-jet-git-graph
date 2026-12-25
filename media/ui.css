@@ -805,3 +805,50 @@ dialog.push-dialog {
     min-height: 27px;
   }
 }
+
+.conflict-view {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+  background: var(--bg);
+}
+.conflict-view header strong,
+.conflict-head strong,
+.conflict-name > * {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conflict-view header input { max-width: 300px; margin-left: auto; }
+.conflict-scroll { flex: 1; overflow: auto; }
+.conflict-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 2fr) repeat(2, minmax(142px, 1fr));
+  min-width: 490px;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+}
+.conflict-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+  border-bottom: var(--line);
+}
+.conflict-group { width: 100%; text-align: left; color: var(--blue); }
+.conflict-file { user-select: none; }
+.conflict-file:hover { background: var(--hover); }
+.conflict-file[aria-selected=true] {
+  background: var(--vscode-list-activeSelectionBackground, #17579a);
+  color: var(--vscode-list-activeSelectionForeground, white);
+}
+.conflict-name { display: grid; gap: 2px; }
+.conflict-status { display:flex; align-items:center; gap:6px; }
+.conflict-file .warn { grid-column: 1 / -1; }
+.resolved-result { grid-column: span 2; color: var(--green); }
+.conflict-file .take { opacity: 0; border-color: currentColor; }
+.conflict-file:hover .take, .conflict-file:focus-within .take { opacity: 1; }
+.conflict-report { max-height: 28vh; overflow: auto; padding: 5px 12px; border-bottom: var(--line); }
+.conflict-view > .tools { border-top: var(--line); }
+.callout { white-space: pre-wrap; overflow-wrap: anywhere; }

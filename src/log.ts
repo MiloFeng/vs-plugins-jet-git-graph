@@ -1,3 +1,4 @@
+import { conflictView } from './conflictView'
 import { dialogMessage } from './dialogView'
 import { app, button, el, svg, vscode } from './dom'
 import { commitRows, renderDetails } from './historyView'
@@ -448,6 +449,7 @@ function info(d: Details) {
   if (!c || c.id !== d.id) return
   renderDetails(detail, c, d, (index) => send('diff', { id: c.id, index }))
 }
+let conflicts: ReturnType<typeof conflictView> | undefined
 let comparing: ReturnType<typeof comparisonView> | undefined
 function leaveComparison() {
   comparing?.close()
@@ -459,6 +461,25 @@ query.oninput = author.onchange = rows
 window.addEventListener('message', ({ data: m }) => {
   if (!m || typeof m !== 'object' || typeof m.type !== 'string') return
   if (dialogMessage(m)) return
+  if (m.type === 'conflicts') {
+    if (m.event === 'close') {
+      conflicts?.dispose()
+      conflicts = undefined
+      return
+    }
+    const d = m.data
+    if (
+      typeof d?.key !== 'string' ||
+      !Array.isArray(d.rows) ||
+      !d.rows.every((r: any) => typeof r?.path === 'string' && typeof r.code === 'string')
+    )
+      return
+    close()
+    leaveComparison()
+    if (conflicts) conflicts.update(d)
+    else conflicts = conflictView(d)
+    return
+  }
   if (m.type === 'toast' && typeof m.message === 'string') return flash(m.message)
   if (m.type === 'notices' && Array.isArray(m.notices)) {
     notices = m.notices
