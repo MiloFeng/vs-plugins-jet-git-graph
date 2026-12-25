@@ -35,13 +35,6 @@ export async function pushDefaults(repo: Repo, s: Overview, ref: Ref) {
   }
 }
 
-// Keep URLs and lease data in the extension. A preview represents exactly one destination.
-async function destination(repo: Repo, remote: string, signal?: AbortSignal) {
-  const urls = (await repo.git(['remote', 'get-url', '--push', '--all', '--', remote], signal)).trimEnd()
-  if (!urls || urls.includes('\n')) throw Error('请选择仅配置一个推送地址的远端')
-  return urls
-}
-
 export async function previewPush(
   repo: Repo,
   s: Overview,
@@ -60,7 +53,7 @@ export async function previewPush(
   const tip = hash(ref.oid)
   const others = [...new Set(s.refs.filter((r) => r.remoteName === remote).map((r) => hash(r.oid)))]
   const [url, up, commits] = await Promise.all([
-    destination(repo, remote, signal),
+    repo.destination(remote, signal),
     tracking(repo, ref, signal),
     repo.history(expected ? [hash(expected) + '..' + tip] : [tip, '--not', ...others], 251, signal),
   ])
@@ -108,7 +101,7 @@ export function executePush(
       throw Error('仓库状态已变化，请刷新推送预览')
     const local = now.refs.find((r) => !r.remote && r.full === ref.full)
     if (!local || local.oid !== ref.oid) throw Error('本地分支已更新，请刷新推送预览')
-    if ((await destination(repo, remote)) !== url || (await tracking(repo, ref)).upstream !== upstream)
+    if ((await repo.destination(remote)) !== url || (await tracking(repo, ref)).upstream !== upstream)
       throw Error('远端或上游已变化，请刷新推送预览')
     const branch = 'refs/heads/' + (await repo.name(target))
     if (expected && (expected === ref.oid || (!force && !preview.commits.length)))
@@ -135,7 +128,7 @@ export function executePush(
         const [localTip, remoteTip, currentUrl] = await Promise.all([
           repo.git(['rev-parse', '--verify', ref.full]),
           repo.git(['rev-parse', '--verify', tracked]),
-          destination(repo, remote),
+          repo.destination(remote),
         ])
         if (
           localTip.trim() !== ref.oid ||

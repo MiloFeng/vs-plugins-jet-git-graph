@@ -21,6 +21,8 @@ import {
   branchOps,
   commitOps,
   caption,
+  deletionBlock,
+  remoteBranch,
   FileChange,
   Details,
   LogData,
@@ -96,7 +98,10 @@ class Workspace {
     readonly preview: (name: string, text: string) => Promise<void>,
     gitPath?: string,
   ) {
-    this.repo = new Repo(source.rootUri.fsPath, gitPath)
+    this.repo = new Repo(source.rootUri.fsPath, gitPath, async () => {
+      const session = await v.authentication.getSession('github', ['repo'], { createIfNone: true })
+      return session.accessToken
+    })
     this.subs.push(source.state.onDidChange(() => this.schedule()))
     void this.watch().catch(() => {})
   }
@@ -193,7 +198,7 @@ class Workspace {
       rebase: '在目标分支上重放当前分支的提交。变基将改写提交历史。',
       pullRebase: '获取远程分支，再将当前分支变基到获取的提交。这会改写历史。',
       pullMerge: '获取远程分支并合并到当前分支。',
-      deleteBranch: '仅删除已合入的本地分支，不会删除远端分支。',
+      deleteBranch: '未合入的提交也会失去此分支引用。不会删除远端分支。',
       create: '在所选位置创建并签出本地分支。',
       tag: '为该提交创建本地轻量标记。',
       worktree: '请输入绝对路径或选择空目录。新工作树使用分离 HEAD。',
@@ -207,6 +212,25 @@ class Workspace {
     }
     if (op === 'reset') prompt.label = '重置'
     else prompt.info = notes[op] ?? '用全部暂存改动创建 ' + op + '! 提交，后续可通过交互式变基整理。'
+    if (op === 'deleteBranch') {
+      if (typeof target === 'string') throw Error('请选择要删除的分支')
+      const reason = deletionBlock(target, s.current)
+      if (reason) throw Error(reason)
+      prompt.title = prompt.label = target.remote ? '删除远端分支' : '删除本地分支'
+      prompt.to = target.name + ' · ' + target.oid.slice(0, 9)
+      if (target.remote) {
+        const preview = await this.repo.deletionPreview(target)
+        value = preview.key
+        if (preview.label) prompt.from = preview.label
+        if (!this.valid(s)) throw Error('仓库已刷新，请重新选择分支')
+        prompt.info =
+          '将从远端「' +
+          target.remoteName +
+          '」删除 refs/heads/' +
+          remoteBranch(target) +
+          '，会影响所有协作者。本地分支不受影响。'
+      }
+    }
     if (op === 'create') prompt.title = '新建分支'
     if (op === 'worktree') prompt.title = '新建工作树'
     const answer = await this.ui.ask(prompt, async (m, send) => {
@@ -248,9 +272,15 @@ class Workspace {
     )
       return
     await this.run(
-      () => this.repo.change(s, op, target, value, () => this.valid(s)),
+      async () => {
+        const result = await this.repo.change(s, op, target, value, () => this.valid(s))
+        if (result && typeof result === 'object' && 'warning' in result)
+          this.notify('请核对上游配置', result.warning, 'warning')
+      },
       prompt.title.replace(/…$/, ''),
-      [prompt.from, prompt.to, prompt.input && answer].filter(Boolean).join(' → '),
+      op === 'deleteBranch' && typeof target !== 'string'
+        ? target.full + ' · 原提交 ' + target.oid
+        : [prompt.from, prompt.to, prompt.input && answer].filter(Boolean).join(' → '),
     )
   }
 

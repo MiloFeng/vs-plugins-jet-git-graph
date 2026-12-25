@@ -3,7 +3,7 @@
   "displayName": "JetGit Graph",
   "description": "Explore Git history, preview branch pushes, track session notifications and resolve conflicts in a three-way editor. | 在 VS Code 中浏览 Git 分支图、预览推送、查看会话通知并使用三栏编辑器解决冲突。",
   "publisher": "MiloFeng",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "license": "MIT",
   "engines": {

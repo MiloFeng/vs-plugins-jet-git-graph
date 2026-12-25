@@ -3,8 +3,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { githubDeletion, githubRepository } from './githubDeletion'
 import {
   ConflictRow,
+  deletionBlock,
+  remoteBranch,
   blocks,
   edits,
   lines,
@@ -86,6 +90,119 @@ export class StaleOperation extends Error {
     super('Git 操作或仓库状态已变化，请重新打开冲突列表并重新确认')
   }
 }
+function mapRef(pattern: string, target: string | undefined, name: string) {
+  const [prefix, suffix] = pattern.split('*')
+  if (suffix === undefined) return pattern === name ? (target ?? '') : undefined
+  if (!name.startsWith(prefix) || !name.endsWith(suffix) || name.length < prefix.length + suffix.length)
+    return undefined
+  return target?.replace('*', () => name.slice(prefix.length, name.length - suffix.length)) ?? ''
+}
+
+async function worktreeDirs(common: string) {
+  const linked = path.join(common, 'worktrees')
+  const dirs = await fs.readdir(linked).catch((e) => {
+    if (missing(e)) return []
+    throw e
+  })
+  return [common, ...dirs.sort().map((name) => path.join(linked, name))]
+}
+
+// Detached worktrees may still reserve branches for rebase --update-refs or bisect.
+async function checkBranchOperations(dirs: string[], ref: Ref) {
+  for (const dir of dirs) {
+    for (const marker of [
+      'rebase-merge/head-name',
+      'rebase-apply/head-name',
+      'rebase-merge/update-refs',
+      'BISECT_START',
+    ]) {
+      const text = await fs.readFile(path.join(dir, marker), 'utf8').catch((e) => {
+        if (missing(e)) return ''
+        throw e
+      })
+      if (text.split('\n').includes(ref.full) || (marker === 'BISECT_START' && text.trim() === ref.name))
+        throw Error('分支正在工作树中变基或二分查找，请先完成操作')
+    }
+  }
+}
+
+// A ref lock alone doesn't stop another checkout from attaching its HEAD.
+// Hold Git's index and HEAD locks through commit. update-ref verifies and
+// locks the caller's HEAD itself. Never remove another operation's lock.
+async function withCheckoutLocks<T>(dirs: string[], active: string, run: () => Promise<T>) {
+  const owned: { file: string; handle: fs.FileHandle }[] = []
+  try {
+    for (const dir of dirs) {
+      if (!(await fs.lstat(dir)).isDirectory()) throw Error('工作树目录已变化，请刷新')
+      for (const name of dir === active ? ['index.lock'] : ['index.lock', 'HEAD.lock']) {
+        const file = path.join(dir, name)
+        const handle = await fs.open(file, 'wx').catch(() => {
+          throw Error('工作树正在使用或无法加锁，已阻止删除')
+        })
+        owned.push({ file, handle })
+      }
+    }
+    return await run()
+  } finally {
+    await Promise.all(
+      owned.map(async ({ file, handle }) => {
+        try {
+          const mine = await handle.stat({ bigint: true })
+          const current = await fs.lstat(file, { bigint: true }).catch(() => undefined)
+          if (mine.dev === current?.dev && mine.ino === current.ino) await fs.unlink(file)
+        } finally {
+          await handle.close()
+        }
+      }),
+    )
+  }
+}
+
+type DeleteGuard =
+  | { prepare: string; check: () => Promise<void> }
+  | {
+      directory: string
+      physical: string
+      expected: string
+      remote: string
+      url: string
+      fetch: string
+      pushes: string
+    }
+
+// Git's lease compares objects, not direct vs symbolic refs. Check the actual
+// locked deletion in receive-pack, alongside the repository's own hooks.
+// The shell programs are constants. No path, ref or configuration is shell code.
+const verifyBare = `physical=$(stat -c '%d:%i' . 2>/dev/null || stat -f '%d:%i' .) || exit 1
+  test "$physical" = "$JETGIT_PHYSICAL" && test . -ef "$JETGIT_DIRECTORY" || exit 1`
+const transactionGuard = `guard() {
+  test "$1" != prepared || {
+    ${verifyBare}
+    IFS= read -r line && test "$line" = "$JETGIT_EXPECTED" && ! IFS= read -r extra
+  }
+}; guard`
+const guardedReceiver = `receive() {
+  # Re-check the selection on entry, but never resolve the write through it.
+  client() { git -C "$JETGIT_CLIENT" "$@"; }
+  test "$(client remote get-url --all -- "$JETGIT_REMOTE")" = "$JETGIT_URL" &&
+    test "$(client remote get-url --push --all -- "$JETGIT_REMOTE")" = "$JETGIT_URL" &&
+    test "$(client config --get-all "remote.$JETGIT_REMOTE.fetch")" = "$JETGIT_FETCH" &&
+    test "$(client config --get-all "remote.$JETGIT_REMOTE.push")" = "$JETGIT_PUSH" || exit 1
+  test "$#" = 1 && test "$1" = "$JETGIT_DIRECTORY" && cd -P "$1" &&
+    test "$PWD" = "$JETGIT_DIRECTORY" || exit 1
+  # Inspect the pinned working directory before opening the repository.
+  ${verifyBare}
+  protected_git() {
+    git --git-dir=. -c hook.jetgit-guard.event=reference-transaction \
+      -c "hook.jetgit-guard.command=$JETGIT_GUARD" "$@"
+  }
+  test "$(protected_git rev-parse --is-bare-repository)" = true || exit 1
+  protected_git config --get-all receive.procReceiveRefs >/dev/null
+  test "$?" = 1 || exit 1
+  protected_git hook list reference-transaction | grep -Fxq jetgit-guard || exit 1
+  protected_git receive-pack .
+}; receive`
+
 type PickPlan = { head: string; commit: string; empty: boolean }
 export class Repo {
   private busy = false
@@ -94,6 +211,7 @@ export class Repo {
   constructor(
     readonly root: string,
     gitPath?: string,
+    private readonly githubSession?: () => Promise<string>,
   ) {
     this.executable =
       typeof gitPath === 'string' && path.isAbsolute(gitPath) && !gitPath.includes('\0') ? gitPath : 'git'
@@ -116,6 +234,7 @@ export class Repo {
     allowed: number[] = [],
     maxBuffer = 16 * 1024 * 1024,
     indexFile?: string,
+    guard?: DeleteGuard,
   ): Promise<Buffer> {
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -142,10 +261,29 @@ export class Repo {
     for (const key of Object.keys(env)) {
       if (/^GIT_(?:TRACE.*|CURL_VERBOSE)$/i.test(key)) delete env[key]
     }
+    // Git translates upstream:track. Keep only this machine-readable output in English.
+    if (args[0] === 'for-each-ref' && args.some((arg) => arg.includes('%(upstream:track'))) {
+      for (const key of Object.keys(env))
+        if (/^(?:LC_ALL|LC_MESSAGES|LANGUAGE|LANG)$/i.test(key)) delete env[key]
+      env.LC_ALL = env.LANGUAGE = 'C'
+    }
     if (indexFile) env.GIT_INDEX_FILE = indexFile
+    if (guard && 'directory' in guard) {
+      env.GIT_ALLOW_PROTOCOL = 'file'
+      env.JETGIT_CLIENT = this.root
+      env.JETGIT_REMOTE = guard.remote
+      env.JETGIT_URL = guard.url
+      env.JETGIT_FETCH = splitZ(guard.fetch).join('\n')
+      env.JETGIT_PUSH = splitZ(guard.pushes).join('\n')
+      env.JETGIT_DIRECTORY = guard.directory
+      env.JETGIT_PHYSICAL = guard.physical
+      env.JETGIT_EXPECTED = guard.expected
+      env.JETGIT_GUARD = transactionGuard
+    }
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted()
       this.lifetime.signal.throwIfAborted()
+      let aborted: unknown
       const child = execFile(
         this.executable,
         ['--no-pager', '--literal-pathspecs', ...args],
@@ -159,6 +297,9 @@ export class Repo {
           windowsHide: true,
         },
         (err, out, stderr) => {
+          if (aborted) return reject(aborted)
+          if (!err && guard && 'prepare' in guard && !out.toString().endsWith('commit: ok\n'))
+            return reject(Error('Git 未确认删除事务，请刷新后核对分支'))
           if (!err || (typeof err.code === 'number' && allowed.includes(err.code))) resolve(out)
           else if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && maxBuffer === 2_000_000)
             reject(Error('文件过大，单侧 Diff 上限为 2 MB'))
@@ -167,11 +308,34 @@ export class Repo {
           else reject(Error(gitDiagnostic(stderr.toString() || err.message)))
         },
       )
-      child.stdin?.end()
+      if (!guard || !('prepare' in guard)) {
+        child.stdin?.end()
+        return
+      }
+      // Inspect worktrees while Git holds the ref locks. EOF without commit aborts.
+      const input = child.stdin!
+      input.on('error', (e) => {
+        aborted ??= e
+      })
+      let output = ''
+      const ready = (chunk: Buffer) => {
+        output += chunk.toString()
+        if (!output.endsWith('prepare: ok\n')) return
+        child.stdout?.off('data', ready)
+        void guard.check().then(
+          () => input.end('commit\n'),
+          (error) => {
+            aborted = error
+            input.end('abort\n')
+          },
+        )
+      }
+      child.stdout?.on('data', ready)
+      input.write(guard.prepare)
     })
   }
-  async git(args: string[], signal?: AbortSignal, allowed?: number[]) {
-    return (await this.raw(args, signal, allowed)).toString()
+  async git(args: string[], signal?: AbortSignal, allowed?: number[], guard?: DeleteGuard) {
+    return (await this.raw(args, signal, allowed, undefined, undefined, guard)).toString()
   }
   async stages(signal?: AbortSignal) {
     const data = new Map<string, Map<number, { mode: string; id: string }>>()
@@ -188,7 +352,7 @@ export class Repo {
   async dir(signal?: AbortSignal) {
     return (await this.git(['rev-parse', '--absolute-git-dir'], signal)).trimEnd()
   }
-  async state(signal?: AbortSignal) {
+  async state(signal?: AbortSignal, ownIndexLock = false) {
     const [dir, stages] = await Promise.all([this.dir(signal), this.stages(signal)])
     const names = await fs.readdir(dir)
     const op =
@@ -204,19 +368,19 @@ export class Repo {
     return {
       op,
       conflicts: [...stages.keys()],
-      locked: names.includes('index.lock') || names.includes('sequencer'),
+      locked: (!ownIndexLock && names.includes('index.lock')) || names.includes('sequencer'),
     }
   }
   async overview(signal?: AbortSignal): Promise<Overview> {
     const [state, head, branch, list, reflog, remoteList] = await Promise.all([
       this.state(signal),
       this.git(['rev-parse', '-q', '--verify', 'HEAD'], signal, [1]),
-      this.git(['symbolic-ref', '-q', '--short', 'HEAD'], signal, [1]),
+      this.git(['symbolic-ref', '-q', 'HEAD'], signal, [1]),
       this.git(
         [
           'for-each-ref',
           '--sort=refname',
-          '--format=%(refname)%00%(objectname)%00%(symref)',
+          '--format=%(refname)%00%(objectname)%00%(symref)%00%(upstream:short)%00%(upstream:track,nobracket)',
           'refs/heads',
           'refs/remotes',
         ],
@@ -234,12 +398,21 @@ export class Repo {
       .split('\n')
       .filter(Boolean)
       .flatMap((line) => {
-        const [full, oid, symbolic] = line.split('\0')
+        const [full, oid, symbolic, upstream, track] = line.split('\0')
         if (symbolic) return []
         const name = full.replace(/^refs\/(heads|remotes)\//, '')
         const remote = full.startsWith('refs/remotes/')
         const remoteName = remote ? remotes.find((r) => name.startsWith(r + '/')) : undefined
-        return [{ full, oid: hash(oid), name, remote, remoteName }]
+        const ref: Ref = { full, oid: hash(oid), name, remote, remoteName }
+        if (!remote && upstream && /^(?:gone|ahead \d+(?:, behind \d+)?|behind \d+|)$/.test(track)) {
+          ref.upstream = upstream
+          const ahead = track.match(/\bahead (\d+)/)
+          const behind = track.match(/\bbehind (\d+)/)
+          if (ahead) ref.ahead = Number(ahead[1])
+          if (behind) ref.behind = Number(behind[1])
+          if (track === 'gone') ref.upstreamGone = true
+        }
+        return [ref]
       })
     const recent = [
       ...new Set(
@@ -255,7 +428,7 @@ export class Repo {
     return {
       ...state,
       head: head.trim(),
-      current: branch.trim() || 'HEAD',
+      current: branch.trim().replace(/^refs\/heads\//, '') || 'HEAD',
       refs,
       recent,
       remotes: remoteList.split('\n').filter(Boolean),
@@ -393,6 +566,165 @@ export class Repo {
       '--',
     ])
   }
+  // Keep URLs and lease data in the extension. A preview represents exactly one destination.
+  async destination(remote: string, signal?: AbortSignal) {
+    const urls = (await this.git(['remote', 'get-url', '--push', '--all', '--', remote], signal)).replace(
+      /\n$/,
+      '',
+    )
+    if (!urls || urls.includes('\n')) throw Error('请选择仅配置一个推送地址的远端')
+    return urls
+  }
+  async deletionDestination(ref: Ref) {
+    return (await this.deletionPlan(ref)).key
+  }
+  async deletionPreview(ref: Ref) {
+    const plan = await this.deletionPlan(ref)
+    return { key: plan.key, label: plan.hosted?.label }
+  }
+  private async deletionSelection(ref: Ref) {
+    const remote = ref.remoteName
+    const branch = remoteBranch(ref)
+    if (!remote || !branch || branch === 'master') throw Error('不能删除远端 master 或未知分支')
+    await this.name(branch)
+    const [push, url, fetch, pushes] = await Promise.all([
+      this.destination(remote),
+      this.git(['remote', 'get-url', '--all', '--', remote]),
+      this.git(['config', '--null', '--get-all', 'remote.' + remote + '.fetch'], undefined, [1]),
+      this.git(['config', '--null', '--get-all', 'remote.' + remote + '.push'], undefined, [1]),
+    ])
+    if (url !== push + '\n') throw Error('Fetch 与推送地址已变化或不唯一，已阻止删除')
+    const source = 'refs/heads/' + branch
+    let matched = false
+    for (const line of splitZ(fetch)) {
+      const [from, to] = line.replace(/^[+^]/, '').split(':')
+      const forward = mapRef(from, to, source)
+      const reverse = to && mapRef(to, from, ref.full)
+      if (forward === undefined && reverse === undefined) continue
+      if (line.startsWith('^') || forward !== ref.full || reverse !== source)
+        throw Error('远端分支映射有歧义，请检查 Fetch 配置')
+      matched = true
+    }
+    if (!matched) throw Error('找不到对应的远端分支映射，请检查 Fetch 配置')
+
+    const selection = digest(JSON.stringify([ref.full, ref.oid, remote, url, push, fetch, pushes]))
+    return { remote, source, push, fetch, pushes, selection }
+  }
+  private async deletionPlan(ref: Ref) {
+    const { remote, source, push, fetch, pushes, selection } = await this.deletionSelection(ref)
+    const github = githubRepository(push)
+    if (github) {
+      const hosted = await githubDeletion(github, source, ref.oid, this.githubSession, this.lifetime.signal)
+      return { hosted, selection, key: digest(JSON.stringify([selection, ...hosted.identity])) }
+    }
+    // ls-remote cannot certify that a server will still delete the same direct
+    // ref at commit time. Never fall back to plain push for an unguarded server.
+    const local = push.startsWith('file://') ? fileURLToPath(push) : push
+    if (
+      (!path.isAbsolute(local) && local.includes(':')) ||
+      local.startsWith('//') ||
+      local.startsWith('\\\\')
+    )
+      throw Error('无法验证网络远端的引用事务保护，已阻止删除。请在托管平台核对并删除分支。')
+    const directory = await fs.realpath(path.resolve(this.root, local))
+    const stat = await fs.stat(directory, { bigint: true })
+    const server = ['--git-dir=' + directory]
+    if ((await this.git([...server, 'rev-parse', '--is-bare-repository'])).trim() !== 'true')
+      throw Error('只能对支持引用事务保护的本地裸远端执行删除')
+    if (await this.git([...server, 'symbolic-ref', '-q', source], undefined, [1]))
+      throw Error('远端分支为符号引用，拒绝删除以保护其指向的分支')
+    const hooks = await this.git([
+      ...server,
+      '-c',
+      'hook.jetgit-guard.event=reference-transaction',
+      '-c',
+      'hook.jetgit-guard.command=' + transactionGuard,
+      'hook',
+      'list',
+      'reference-transaction',
+    ]).catch(() => '')
+    if (!hooks.split('\n').includes('jetgit-guard'))
+      throw Error('当前 Git 无法启用引用事务保护，已阻止远端删除')
+    const physical = stat.dev + ':' + stat.ino
+    const key = digest(JSON.stringify([selection, directory, physical]))
+    return { hosted: undefined, directory, physical, source, key, remote, url: push, fetch, pushes }
+  }
+  private async deleteLocal(s: Overview, ref: Ref, valid: () => boolean) {
+    const head = s.current === 'HEAD' ? 'HEAD' : 'refs/heads/' + s.current
+    const commands = [
+      'start',
+      'verify ' + head + ' ' + (s.head || '0'.repeat(ref.oid.length)),
+      'delete ' + ref.full + ' ' + hash(ref.oid),
+      'prepare',
+      '',
+    ]
+    const [commonDir, active, storage] = await Promise.all([
+      this.git(['rev-parse', '--git-common-dir']),
+      this.dir().then((dir) => fs.realpath(dir)),
+      this.git(['config', '--get', 'extensions.refStorage'], undefined, [1]),
+    ])
+    if (storage.trim() && storage.trim() !== 'files') throw Error('当前 Git 引用存储不支持工作树签出保护')
+    const common = await fs.realpath(path.resolve(this.root, commonDir.replace(/\n$/, '')))
+    const dirs = await worktreeDirs(common)
+    if (!dirs.includes(active)) throw Error('工作树目录已变化，请刷新')
+    const occupied = async () => {
+      const trees = await this.git(['worktree', 'list', '--porcelain', '-z'])
+        .then(splitZ)
+        .catch(async () => (await this.git(['worktree', 'list', '--porcelain'])).split('\n'))
+      return trees.includes('branch ' + ref.full)
+    }
+    await withCheckoutLocks(dirs, active, async () => {
+      await this.git(['update-ref', '--no-deref', '--stdin'], undefined, [], {
+        prepare: commands.join('\n'),
+        check: async () => {
+          if (await occupied()) throw Error('分支 ' + ref.name + ' 正被工作树使用，请先在该工作树切换分支')
+          await checkBranchOperations(dirs, ref)
+          const [state, current, symbolic, now] = await Promise.all([
+            this.state(undefined, true),
+            this.git(['symbolic-ref', '-q', 'HEAD'], undefined, [1]),
+            this.git(['symbolic-ref', '-q', ref.full], undefined, [1]),
+            worktreeDirs(common),
+          ])
+          if (
+            !valid() ||
+            symbolic ||
+            (current.trim() || 'HEAD') !== head ||
+            state.locked ||
+            state.op ||
+            state.conflicts.length ||
+            now.join('\0') !== dirs.join('\0')
+          )
+            throw Error('仓库或分支状态已变化，请刷新后重新确认')
+        },
+      })
+      // Git has no registry lock for newly added worktrees. Restore only if
+      // the deleted name is still absent and a new worktree attached to it.
+      if ((await worktreeDirs(common)).join('\0') !== dirs.join('\0') && (await occupied())) {
+        await this.git(['update-ref', '--no-deref', ref.full, ref.oid, '0'.repeat(ref.oid.length)])
+        throw Error('新工作树正在使用此分支，已恢复原提交 ' + ref.oid)
+      }
+    })
+
+    // Guard cleanup with a second transaction. A concurrent recreation either
+    // wins first (and keeps its config) or waits until the old settings are gone.
+    try {
+      await this.git(['update-ref', '--no-deref', '--stdin'], undefined, [], {
+        prepare: 'start\nverify ' + ref.full + ' ' + '0'.repeat(ref.oid.length) + '\nprepare\n',
+        check: async () => {
+          for (const key of ['merge', 'remote', 'pushRemote']) {
+            await this.git(
+              ['config', '--local', '--unset-all', 'branch.' + ref.name + '.' + key],
+              undefined,
+              [5],
+            )
+          }
+        },
+      })
+    } catch {
+      return { warning: '分支已重新创建或上游配置未能清理，请核对同名分支的上游。' }
+    }
+    return ''
+  }
   async upstream(current: string) {
     const value = (
       await this.git([
@@ -447,7 +779,7 @@ export class Repo {
         if (auto) return false
         throw Error('当前仓库没有配置远端')
       }
-      await this.git(['fetch', '--prune', '--'])
+      await this.git(['fetch', '--all', '--prune', '--'])
       return true
     })
   }
@@ -503,11 +835,53 @@ export class Repo {
           return this.git(['tag', '--', value, id])
         case 'detach':
           return this.git(['switch', '--detach', '--', id])
-        case 'deleteBranch':
-          if (!ref || ref.remote || ref.name === now.current) throw Error('只能删除非当前本地分支')
-          if ((await this.git(['merge-base', id, hash(now.head)], undefined, [1])).trim() !== id)
-            throw Error('分支尚未合入当前分支')
-          return this.git(['branch', '-d', '--', ref.name])
+        case 'deleteBranch': {
+          if (!ref) throw Error('请选择要删除的分支')
+          const reason = deletionBlock(ref, now.current)
+          if (reason) throw Error(reason)
+          if (!ref.remote) return this.deleteLocal(now, ref, valid)
+          const plan = await this.deletionPlan(ref)
+          if (plan.key !== value) throw Error('远端地址或引用映射已变化，请刷新并重新确认')
+          if ((await this.git(['rev-parse', '--verify', ref.full])).trim() !== id || !valid())
+            throw Error('分支已更新，请刷新并重新确认')
+          if (plan.hosted) {
+            if ((await this.deletionSelection(ref)).selection !== plan.selection || !valid())
+              throw Error('远端地址或引用映射已变化，请重新确认')
+            await plan.hosted.execute()
+          } else {
+            try {
+              await this.git(
+                [
+                  'push',
+                  '--receive-pack=' + guardedReceiver,
+                  '--force-with-lease=' + plan.source + ':' + id,
+                  '--no-follow-tags',
+                  '--recurse-submodules=no',
+                  '--',
+                  plan.directory,
+                  ':' + plan.source,
+                ],
+                undefined,
+                [],
+                {
+                  ...plan,
+                  expected: id + ' ' + '0'.repeat(id.length) + ' ' + plan.source,
+                },
+              )
+            } catch (e) {
+              throw Error(
+                '删除远端分支失败，目标已变化、服务器拒绝删除或不支持引用事务保护。请 Fetch 后核对分支和权限。\n' +
+                  gitDiagnostic(e instanceof Error ? e.message : String(e)),
+              )
+            }
+          }
+          // Neither a pinned path nor the hosted API prunes a named tracking ref.
+          // Preserve concurrent fetches and never follow a replacement symref.
+          await this.git(['update-ref', '--no-deref', '-d', ref.full, id]).catch(() => {
+            throw Error('远端分支已删除，本地跟踪引用已变化或无法清理，请 Fetch 后核对')
+          })
+          return ''
+        }
         case 'worktree':
           if (!path.isAbsolute(value)) throw Error('请选择工作树目录')
           return this.git(['worktree', 'add', '--detach', '--', value, id])

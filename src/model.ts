@@ -1,4 +1,33 @@
-export type Ref = { full: string; name: string; oid: string; remote: boolean; remoteName?: string }
+export type Ref = {
+  full: string
+  name: string
+  oid: string
+  remote: boolean
+  remoteName?: string
+  upstream?: string
+  ahead?: number
+  behind?: number
+  upstreamGone?: boolean
+}
+export function remoteBranch(ref: Ref) {
+  const remote = ref.remoteName
+  if (
+    !ref.remote ||
+    !remote ||
+    remote.startsWith('-') ||
+    remote === '.' ||
+    !ref.full.startsWith('refs/remotes/' + remote + '/')
+  )
+    return ''
+  return ref.full.slice('refs/remotes/'.length + remote.length + 1)
+}
+export function deletionBlock(ref: Ref, current: string) {
+  if (!ref.remote) return ref.name === current ? '不能删除当前分支' : ''
+  const branch = remoteBranch(ref)
+  if (!branch) return '无法确定所属远端'
+  return branch === 'master' ? '禁止删除远端 master 分支' : ''
+}
+
 export type Commit = {
   id: string
   parents: string[]
@@ -88,9 +117,18 @@ export type Details = { id: string; body: string; files: FileChange[]; branches:
 
 export function groups(s: Overview, includeRecent: boolean): [string, Ref[]][] {
   const local = s.refs.filter((r) => !r.remote)
+  const remotes = new Map<string, Ref[]>()
+  for (const ref of s.refs) {
+    if (!ref.remote) continue
+    const name = ref.remoteName ?? ''
+    const group = remotes.get(name) ?? []
+    if (remoteBranch(ref) === 'master') group.unshift(ref)
+    else group.push(ref)
+    remotes.set(name, group)
+  }
   const result: [string, Ref[]][] = [
     ['本地', local],
-    ['远程', s.refs.filter((r) => r.remote)],
+    ['远程', [...remotes.values()].flat()],
   ]
   if (includeRecent)
     result.unshift(['最近', s.recent.flatMap((name) => local.filter((r) => r.name === name))])

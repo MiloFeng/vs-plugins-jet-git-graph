@@ -466,6 +466,167 @@ async function run() {
       event({ type: 'prompt', key: 'one', prompt: { title: '确认操作', root: '/repo/demo', ...data } })
     const answer = (data) => event({ type: 'promptResult', key: 'one', ...data })
     const dismiss = () => event({ type: 'dismiss', key: 'one' })
+    // The first right-click may happen before checkout and watcher refreshes settle.
+    await state({ refs: [local], current: 'topic', head: 'b' })
+    await topic.click({ button: 'right' })
+    const deletion = log.locator('.menu').getByText('删除分支…')
+    assert.ok(await deletion.isDisabled())
+    await state({ refs: [local], current: 'main', token: 'checkout' })
+    assert.ok(await deletion.isEnabled())
+    assert.equal(await log.locator('.menu .menu-dot').count(), 0)
+    assert.equal(await topic.locator('.menu-dot').count(), 1)
+    const box = await deletion.boundingBox()
+    await log.mouse.move(box.x + 5, box.y + 5)
+    await log.mouse.down()
+    await state({ refs: [local], token: 'watcher' })
+    await log.mouse.up()
+    assert.deepEqual(await outputOf(), {
+      type: 'branch',
+      ref: local.full,
+      id: undefined,
+      op: 'deleteBranch',
+      token: 'watcher',
+    })
+    await topic.click({ button: 'right' })
+    await state({ refs: [local], op: 'rebase' })
+    assert.ok(await deletion.isDisabled())
+    await log.keyboard.press('Escape')
+    assert.equal(await log.locator('.menu').count(), 0)
+    await topic.click({ button: 'right' })
+    await state({ refs: [local] })
+    await tree.locator('input').click()
+    assert.equal(await log.locator('.menu').count(), 0)
+    await topic.click({ button: 'right' })
+    await state({ refs: [{ ...local, oid: 'changed' }] })
+    assert.equal(await log.locator('.menu').count(), 0)
+    await topic.click({ button: 'right' })
+    await state({ refs: [local], repos: ['elsewhere'] })
+    assert.equal(await log.locator('.menu').count(), 0)
+
+    await state({ refs: [local], current: 'topic', head: 'b' })
+    await tree.locator('input').fill('unmatched')
+    const headRow = tree.locator('[data-ref="HEAD"]')
+    await headRow.click({ button: 'right' })
+    await state({ refs: [local], current: 'topic', head: 'b', op: 'rebase' })
+    assert.ok(await deletion.isDisabled())
+    await log.locator('.menu').getByText('显示与工作树的差异').click()
+    assert.ok(await headRow.evaluate((row) => row === document.activeElement))
+    await tree.locator('input').fill('')
+    await state({ refs: [local] })
+    await topic.click({ button: 'right' })
+    await state({ refs: [local], token: 'live-node' })
+    await log.locator('.menu').getByText('签出 topic').click()
+    assert.ok(await topic.evaluate((row) => row === document.activeElement))
+
+    const clickAcrossRefresh = async (item, data) => {
+      const bounds = await item.boundingBox()
+      await log.mouse.move(bounds.x + 4, bounds.y + 4)
+      await log.mouse.down()
+      await state(data)
+      await log.mouse.up()
+      assert.equal((await outputOf()).token, data.token)
+    }
+    const first = commit('aa', 'first')
+    const second = { ...commit('bb', 'second'), parents: ['aa'] }
+    const history = { commits: [first], head: 'aa' }
+    await state(history)
+    const firstRow = log.locator('[data-id="aa"]')
+    await firstRow.click({ button: 'right' })
+    await log.keyboard.press('ArrowDown')
+    await state({ ...history, token: 'keyboard' })
+    assert.equal(await log.locator('.menu :focus').innerText(), '复制修订号')
+    await clickAcrossRefresh(log.locator('.menu').getByText('复制修订号'), {
+      ...history,
+      token: 'commit-refresh',
+    })
+    assert.equal((await outputOf()).op, 'copy')
+    assert.ok(await firstRow.evaluate((row) => row === document.activeElement))
+    await firstRow.click({ button: 'right' })
+    const child = log.locator('.menu').getByText('转到子提交')
+    assert.ok(await child.isDisabled())
+    await state({ ...history, commits: [second, first] })
+    assert.ok(await child.isEnabled())
+    await state({ ...history, commits: [{ ...first, parents: ['cc'] }] })
+    assert.ok(await log.locator('.menu').getByText('转到父提交').isEnabled())
+    await state({ refs: [local] })
+    assert.equal(await log.locator('.menu').count(), 0)
+    await branchButton.click()
+    await log.locator('.branches [data-ref]').hover()
+    await state({ refs: [] })
+    assert.equal(await log.locator('.menu').count(), 0)
+    assert.ok(await log.locator('.branches input').isVisible())
+    await log.keyboard.press('Escape')
+
+    const remoteRef = (remoteName, branch) => {
+      const name = remoteName + '/' + branch
+      return { ...nested, name, remoteName, full: 'refs/remotes/' + name }
+    }
+    const masters = ['origin', 'team/origin'].map((name) => remoteRef(name, 'master'))
+    const remotes = [remoteRef('aaa', 'dev'), remoteRef('origin', 'aaa'), nested, ...masters]
+    await state({ refs: remotes })
+    assert.deepEqual(await tree.locator('.branch-name').allTextContents(), [
+      'aaa/dev',
+      'origin/master',
+      'origin/aaa',
+      'team/origin/master',
+      nested.name,
+    ])
+    const remoteDelete = log.locator('.menu').getByText('删除远端分支…')
+    for (const ref of remotes) {
+      await tree.locator('[data-ref="' + ref.full + '"]').click({ button: 'right' })
+      assert.equal(await remoteDelete.isDisabled(), masters.includes(ref))
+      await log.keyboard.press('Escape')
+    }
+    await branchButton.click()
+    assert.deepEqual(await log.locator('.branches details details summary').allTextContents(), [
+      'aaa',
+      'origin',
+      'team/origin',
+    ])
+    for (const group of (await log.locator('.branches details details').all()).slice(1))
+      assert.match(await group.locator('.branch-name').first().innerText(), /master$/)
+    await log.locator('.branches [data-ref="' + nested.full + '"]').hover()
+    await clickAcrossRefresh(remoteDelete, { refs: remotes, token: 'picker' })
+    assert.equal((await outputOf()).ref, nested.full)
+    assert.equal((await outputOf()).token, 'picker')
+
+    const longName = 'feature/' + '超长分支名'.repeat(20)
+    const tracked = { ...local, name: longName, full: 'refs/heads/' + longName, upstream: 'origin/中文' }
+    await log.setViewportSize({ width: 850, height: 520 })
+    for (const [extra, badge, hint] of [
+      [{ ahead: 2 }, '↑2', '领先 2'],
+      [{ behind: 3 }, '↓3', '落后 3'],
+      [{}, '', '已与 origin/中文 同步'],
+      [{ upstream: undefined }, '', tracked.full],
+      [{ upstreamGone: true }, '⚠', '上游 origin/中文 不可用'],
+      [{ ahead: -1, behind: 1.5 }, '', tracked.full],
+      [{ ahead: 2, behind: 3 }, '↑2 ↓3', '领先 2、落后 3'],
+    ]) {
+      await state({ refs: [{ ...tracked, ...extra }], current: longName })
+      const row = tree.locator('.branch-row')
+      assert.equal((await row.locator('.tracking').allTextContents()).join(''), badge)
+      assert.ok((await row.getAttribute('title')).includes(hint))
+    }
+    await branchButton.click()
+    for (const row of await log.locator('.branch-row').all()) {
+      assert.ok(
+        await row.evaluate((b) => {
+          const name = b.querySelector('.branch-name')
+          const count = b.querySelector('.tracking').getBoundingClientRect()
+          const current = b.querySelector('.current-label').getBoundingClientRect()
+          return (
+            name.scrollWidth > name.clientWidth &&
+            name.clientWidth > 0 &&
+            name.getBoundingClientRect().right <= count.left &&
+            count.right <= current.left &&
+            current.right <= b.getBoundingClientRect().right &&
+            b.scrollWidth <= b.clientWidth
+          )
+        }),
+      )
+    }
+    await log.keyboard.press('Escape')
+    await log.setViewportSize({ width: 1280, height: 720 })
     const bell = log.locator('.bell')
     await state({ refs: [local, nested], remotes: ['origin', 'team/origin'], commits: [commit('a', unsafe)] })
     await log.locator('.row').click({ button: 'right' })
@@ -510,6 +671,13 @@ async function run() {
     assert.equal(await panes.count(), 0)
     await log.setViewportSize({ width: 550, height: 300 })
     const dialog = log.locator('dialog')
+    for (const label of ['删除本地分支', '删除远端分支']) {
+      await prompt({ title: label, danger: true, label, to: longName + ' · abcdef012' })
+      assert.equal(await log.locator('dialog.danger :focus').innerText(), '取消')
+      await log.keyboard.press('Enter')
+      assert.equal((await outputOf()).action, 'cancel')
+      await dismiss()
+    }
     await prompt({ input: 'reset', from: 'main', to: 'abcd · ' + unsafe })
     assert.equal(await dialog.locator(':focus').innerText(), '取消')
     await dialog.getByText('Hard').click()

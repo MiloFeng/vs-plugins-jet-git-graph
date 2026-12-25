@@ -14,6 +14,7 @@ import {
   commitOps,
   commitGroups,
   caption,
+  deletionBlock,
   groups,
 } from './model'
 let s: LogData,
@@ -168,16 +169,32 @@ function highlight() {
 }
 function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
   e.preventDefault()
+  showActions(e.currentTarget as HTMLElement, e.clientX, e.clientY, ref, c, pair)
+}
+function menuTrigger(branch?: string, commit?: string, head = false) {
+  if (commit)
+    return [...log.querySelectorAll<HTMLElement>('[data-id]')].find((row) => row.dataset.id === commit)
+  if (!branch) return
+  const rows = [...(popup ?? refs).querySelectorAll<HTMLElement>('[data-ref]')]
+  const current = !popup && branch === 'refs/heads/' + s.current
+  const exact = rows.find((row) => row.dataset.ref === branch)
+  if (head || (!exact && current)) return current ? rows.find((row) => row.dataset.ref === 'HEAD') : undefined
+  return exact
+}
+function showActions(trigger: HTMLElement, x: number, y: number, ref?: Ref, c?: Commit, pair = false) {
   menu?.remove()
   menu = el('div', 'popup menu')
   menu.tabIndex = -1
-  const trigger = e.currentTarget as HTMLElement
+  const head = trigger.dataset.ref === 'HEAD'
+  if (head) menu.dataset.head = 'true'
+  if (ref && !pair) menu.dataset.branch = ref.full
+  if (c) menu.dataset.commit = c.id
   const rect = trigger.getBoundingClientRect()
   menu.onkeydown = (ev) => {
     if (ev.key === 'ArrowLeft' && popup) {
       menu?.remove()
       menu = undefined
-      trigger.focus()
+      menuTrigger(ref?.full, c?.id, head)?.focus()
     }
   }
   if (pair) {
@@ -218,12 +235,14 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
             ? '新建分支…'
             : caption(op, ref?.name ?? c!.id.slice(0, 9), s.current)
       const item = button(label, () => {
-        const origin = popup ? header.querySelector<HTMLButtonElement>('.branch') : trigger
+        const origin = popup
+          ? header.querySelector<HTMLButtonElement>('.branch')
+          : menuTrigger(ref?.full, c?.id, head)
         close()
         origin?.focus({ preventScroll: true })
         send(ref ? 'branch' : 'commit', { ref: ref?.full, id: c?.id, op })
       })
-      item.prepend(el('span', 'menu-dot'))
+      if (op === 'deleteBranch' && ref?.remote) item.textContent = item.title = '删除远端分支…'
       if (['reset', 'undo', 'drop', 'interactive', 'deleteBranch'].includes(op)) item.classList.add('danger')
       const blocked =
         locked &&
@@ -231,7 +250,7 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
       const noRemote = op === 'pushBranch' && !s.remotes?.length
       const disabled = ref
         ? (current && ['switch', 'switchRebase', 'compare', 'merge', 'rebase'].includes(op)) ||
-          (op === 'deleteBranch' && (current || ref.remote)) ||
+          (op === 'deleteBranch' && deletionBlock(ref, s.current)) ||
           (!s.head && op === 'compare')
         : (op === 'parent' && !c!.parents.length) ||
           (op === 'child' && !s.commits.some((x) => x.parents.includes(c!.id))) ||
@@ -258,7 +277,7 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
       if (item.disabled && !blocked && !noRemote) {
         if (op === 'parent') item.title = '根提交没有父提交'
         else if (op === 'undo') item.title = '仅可撤消有一个父提交的 HEAD'
-        else if (op === 'deleteBranch') item.title = '仅可删除非当前本地分支'
+        else if (op === 'deleteBranch' && ref) item.title = deletionBlock(ref, s.current)
         else if (current) item.title = '当前分支不支持该操作'
         else if (!s.head) item.title = '仓库尚无当前提交'
         else if (c && c.parents.length > 1) item.title = '合并提交不支持该操作'
@@ -271,7 +290,7 @@ function actions(e: MouseEvent, ref?: Ref, c?: Commit, pair = false) {
     if (ref && locked) menu.append(el('div', 'menu-label warn', '分支写操作已暂停，请先完成操作或解决冲突'))
   }
   const bounds = popup?.getBoundingClientRect()
-  position(menu, bounds?.right ?? (pair ? rect.right : e.clientX), bounds ? rect.top : e.clientY)
+  position(menu, bounds?.right ?? (pair ? rect.right : x), bounds ? rect.top : y)
   if (bounds && menu.offsetLeft < bounds.right && bounds.left > menu.offsetWidth)
     menu.style.left = bounds.left - menu.offsetWidth + 'px'
   if (!popup) menu.focus({ preventScroll: true })
@@ -294,6 +313,30 @@ function match(name: string, q: string) {
   let i = -1
   const text = name.toLowerCase()
   return [...q.toLowerCase()].every((c) => (i = text.indexOf(c, i + 1)) !== -1)
+}
+function trackingLabel(b: HTMLButtonElement, r: Ref) {
+  if (!r.upstream || r.remote) return
+  if (r.upstreamGone) {
+    b.title += ' · 上游 ' + r.upstream + ' 不可用（远端分支可能已删除）'
+    b.append(el('small', 'tracking gone', '⚠'))
+    return
+  }
+  const counts = el('small', 'tracking')
+  const detail: string[] = []
+  for (const [key, arrow, label] of [
+    ['ahead', '↑', '领先'],
+    ['behind', '↓', '落后'],
+  ] as const) {
+    const n = r[key]
+    if (!n || !Number.isSafeInteger(n) || n < 0) continue
+    if (detail.length) counts.append(' ')
+    counts.append(el('span', key, arrow + n))
+    detail.push(label + ' ' + n)
+  }
+  if (detail.length) {
+    b.title += ' · 相对 ' + r.upstream + ' ' + detail.join('、') + ' 个提交'
+    b.append(counts)
+  } else if (!r.ahead && !r.behind) b.title += ' · 已与 ' + r.upstream + ' 同步'
 }
 function branches(box: HTMLElement, q: string, dropdown = false) {
   box.replaceChildren()
@@ -332,12 +375,10 @@ function branches(box: HTMLElement, q: string, dropdown = false) {
         }
         parent = remotes.get(remote)!
       }
-      const b = button(
-        (r.remote && dropdown ? '↳  ' : '') + (remote ? r.name.slice(remote.length + 1) : r.name),
-        (e) => (dropdown ? actions(e, r) : choose(e, r)),
-        '',
-        r.full,
-      )
+      const label = (r.remote && dropdown ? '↳  ' : '') + (remote ? r.name.slice(remote.length + 1) : r.name)
+      const b = button('', (e) => (dropdown ? actions(e, r) : choose(e, r)), 'branch-row', r.full)
+      b.append(el('span', 'branch-name', label))
+      trackingLabel(b, r)
       const current = !r.remote && r.name === s.current
       b.prepend(el('span', 'menu-dot ' + (current ? 'current' : r.remote ? 'purple' : '')))
       if (current) b.append(el('small', 'current-label', '当前'))
@@ -456,6 +497,44 @@ function leaveComparison() {
   comparing = undefined
   app.classList.remove('comparing')
 }
+// A scheduled refresh may land between the first right-click and the menu action.
+// Keep the button nodes for equivalent snapshots so a pending click isn't lost.
+function refreshMenu(old: LogData) {
+  if (!menu?.isConnected) return
+  if (menu.classList.contains('pair')) {
+    if (selection.length !== 2) close()
+    return
+  }
+  const { branch, commit, head } = menu.dataset
+  const before = old.refs.find((r) => r.full === branch)
+  const ref = s.refs.find((r) => r.full === branch)
+  const c = s.commits.find((row) => row.id === commit)
+  const trigger = menuTrigger(branch, commit, !!head)
+  if (
+    !trigger ||
+    (!c && (!before || !ref || ref.oid !== before.oid || ref.remoteName !== before.remoteName))
+  ) {
+    menu.remove()
+    menu = undefined
+    return
+  }
+  const hasChild = (data: LogData) => data.commits.some((row) => row.parents.includes(commit!))
+  const sameCommit =
+    !c ||
+    (old.commits.find((row) => row.id === commit)?.parents.join() === c.parents.join() &&
+      hasChild(old) === hasChild(s))
+  if (
+    sameCommit &&
+    old.current === s.current &&
+    old.head === s.head &&
+    old.op === s.op &&
+    old.locked === s.locked &&
+    !!old.conflicts.length === !!s.conflicts.length &&
+    !!old.remotes?.length === !!s.remotes?.length
+  )
+    return
+  showActions(trigger, menu.offsetLeft, menu.offsetTop, ref, c)
+}
 search.oninput = () => branches(refs, search.value)
 query.oninput = author.onchange = rows
 window.addEventListener('message', ({ data: m }) => {
@@ -543,16 +622,16 @@ window.addEventListener('message', ({ data: m }) => {
     !d.commits.every(
       (c: Commit) => typeof c?.id === 'string' && typeof c.date === 'string' && Array.isArray(c.parents),
     ) ||
-    !d.refs.every((r: Ref) => typeof r?.name === 'string')
+    !d.refs.every((r: Ref) => typeof r?.name === 'string' && typeof r.full === 'string')
   )
     return
-  const keepPair = menu?.classList.contains('pair') && selection.length === 2
-  const open = popup?.querySelector('input')
   const old = s
   const changedRepo = old?.repos[old.index] !== d.repos[d.index]
   const validSelection = selection.every((id) => d.refs.some((r: Ref) => r.full === id))
-  if (changedRepo || m.openBranches) leaveComparison()
-  if (changedRepo || !keepPair || !validSelection) close()
+  if (changedRepo || m.openBranches) {
+    leaveComparison()
+    close()
+  }
   s = m.data
   if (changedRepo || old.branch !== s.branch) {
     chosen = ''
@@ -589,14 +668,15 @@ window.addEventListener('message', ({ data: m }) => {
   }
   rows()
   if (focus) log.querySelector('.selected')?.scrollIntoView({ block: 'center' })
-  if (m.openBranches || (open && !changedRepo)) {
+  if (m.openBranches) {
     header.querySelector<HTMLButtonElement>('.branch')?.click()
-    const field = popup?.querySelector('input')
-    if (field && open && !changedRepo) {
-      field.value = open.value
-      field.dispatchEvent(new Event('input'))
-    }
     send('branchesOpened')
+  } else {
+    if (popup) {
+      popup.querySelector('button')!.textContent = s.busy ? '获取中…' : '↓ Fetch'
+      branches(popup.querySelector('.scroll')!, popup.querySelector('input')!.value, true)
+    }
+    refreshMenu(old)
   }
 })
 send('ready')

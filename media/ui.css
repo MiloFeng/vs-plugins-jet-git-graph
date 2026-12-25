@@ -382,7 +382,8 @@ p {
 }
 
 .branches .arrow {
-  float: right;
+  order: 1;
+  margin-left: auto;
   padding: 0 4px;
   font-size: 1.2em;
   line-height: 1;
@@ -507,8 +508,36 @@ p {
 .menu-dot.purple {
   background: var(--vscode-charts-purple);
 }
+.scroll .branch-row {
+  display: flex;
+  align-items: center;
+}
+.branch-row > * {
+  flex: none;
+}
+.branch-row .branch-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tracking {
+  margin-left: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.branch-row:not(.selected):not(:hover) .ahead {
+  color: var(--blue);
+}
+.branch-row:not(.selected):not(:hover) .behind,
+.branch-row:not(.selected):not(:hover) .gone {
+  color: var(--vscode-editorWarning-foreground, orange);
+}
+.branches .branch-row:has(.current-label) .arrow {
+  margin-left: 0;
+}
 .current-label {
-  float: right;
+  margin-left: auto;
+  padding-left: 4px;
   color: inherit;
 }
 .menu-label {
@@ -524,10 +553,6 @@ button.danger,
 .failure > span,
 .dialog-error {
   color: var(--danger);
-}
-.danger .menu-dot,
-button:disabled .menu-dot {
-  background: currentColor;
 }
 .warning-banner:not(:empty),
 .menu-label.warn {

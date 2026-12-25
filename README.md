@@ -18,13 +18,7 @@ Switching branches, inspecting commit history, and resolving merge conflicts sho
 
 > **UI Language Note**: Panel labels, context menus, and command titles inside the extension UI are currently in Simplified Chinese (`Git`, `打开分支图`, `分支操作`, `处理冲突`).
 
-### New in 3.0.0
-
-1. Run **JetGit: 处理冲突** and search by file name or path. Double-click a text conflict to open the three-way editor. For binary or large files, choose a side directly.
-2. Select files with Ctrl/Cmd or Shift and right-click the selection to accept one side. **Right-clicking the unresolved group applies to all unresolved files, including those hidden by the search.**
-3. Review the deletion and overwrite counts before staging. Check the results for skipped files and backup warnings. Once all conflicts are resolved, review all staged changes and choose whether to continue.
-
-### Push previews and notifications in 2.0.0
+### New in 2.0.0
 
 #### Review a push before sending it
 
@@ -183,13 +177,7 @@ Use Node.js 22 or later, npm and Git. Run `npm ci`, then `npm test` to type-chec
 
 切分支、看提交图、解决合并冲突时，不必在终端与多个侧边栏间反复切换。**JetGit Graph** 将三栏彩色提交图、双入口定向分支操作、基于 CodeMirror 6 的可编辑三栏冲突合并器以及可配置自动 Fetch 整合进 VS Code 底部 **Git** 面板与状态栏，界面自动跟随当前深浅色主题。
 
-### 3.0.0 新功能
-
-1. 运行 **JetGit: 处理冲突**，按文件名或路径搜索。双击文本冲突可打开三栏编辑器，二进制文件或大文件可直接接受一侧。
-2. 按住 Ctrl/Cmd 或 Shift 多选文件，右键接受一侧。**右键「未解决」分组执行「全部接受」会处理所有未解决文件，包括搜索隐藏项。**
-3. 暂存前核对删除和覆盖数量，处理后查看跳过项及备份提示。解决全部冲突后，检查暂存区，再决定是否继续。
-
-### 2.0.0 的推送预览与通知
+### 2.0.0 新功能
 
 #### 推送前先检查提交和文件
 

@@ -534,7 +534,7 @@ for (const op of ['squash', 'fixup'])
     assert.ok((await g('log', '-1', '--format=%s')).startsWith(op + '!'))
   })
 
-test('签出后变基、仅删除已合并本地分支、分离签出与新工作树', async (t) => {
+test('签出后变基、删除已合并本地分支、分离签出与新工作树', async (t) => {
   const { r, g, id, commit, root } = await fixture(t)
   await g('branch', 'topic')
   const head = await commit('main')
@@ -1170,7 +1170,7 @@ test('变基左右保持基线和重放语义，AA 孤立 CR 可直接接受', a
   assert.equal(await g('show', ':bundle.js'), 'topic\rtext')
 })
 
-async function conflictHost(t, root) {
+async function conflictHost(t, root, authentication) {
   const events = []
   const disposable = () => ({ dispose() {} })
   const uri = (fsPath) => ({ scheme: 'file', fsPath })
@@ -1210,6 +1210,7 @@ async function conflictHost(t, root) {
     onDidCloseRepository: disposable,
   }
   const vscode = {
+    authentication,
     extensions: { getExtension: () => ({ activate: async () => ({ getAPI: () => api }) }) },
     Uri: { file: uri, joinPath: (base, ...parts) => uri(path.join(base.fsPath, ...parts)) },
     StatusBarAlignment: { Left: 1 },
@@ -1630,4 +1631,778 @@ test('索引发布 · 备份校验失败仍保留原件且不回滚暂存', asyn
   assert.ok(backup && result.warnings[0].includes(backup))
   assert.deepEqual(await fs.readFile(backup), before)
   assert.equal((await g('rev-parse', ':' + name)).trim(), state.entries.get(name).get(3).id)
+})
+
+test('分支删除 · 一次危险确认、取消、未合并分支找回及筛选回到全部', async (t) => {
+  const { g, root } = await fixture(t)
+  await g('switch', '-c', 'topic')
+  await g('commit', '--allow-empty', '-m', 'unique')
+  const tip = (await g('rev-parse', 'HEAD')).trim()
+  await g('switch', 'main')
+  const { receive, take } = await conflictHost(t, root)
+  const ref = 'refs/heads/topic'
+  receive({ type: 'filter', ref, token: (await take('log')).data.token })
+  const { data } = await take('log', (m) => m.data.branch === ref)
+  const request = { type: 'branch', op: 'deleteBranch', ref, token: data.token }
+  receive(request)
+  const cancel = await take('prompt')
+  assert.equal(cancel.prompt.danger, true)
+  assert.match(cancel.prompt.info, /未合入.*不会删除远端/)
+  assert.equal(cancel.prompt.to, 'topic · ' + tip.slice(0, 9))
+  receive({ type: 'prompt', key: cancel.key, action: 'cancel' })
+  assert.equal((await g('rev-parse', ref)).trim(), tip)
+  receive(request)
+  const { key } = await take('prompt')
+  receive({ type: 'prompt', key, action: 'submit', value: 'ok' })
+  const success = await take('notices', (m) => m.notices[0]?.kind === 'success')
+  assert.ok(success.notices[0].detail.includes(tip))
+  const refreshed = await take('log', (m) => !m.data.refs.some((r) => r.full === ref))
+  assert.equal(refreshed.data.branch, '')
+  await g('branch', 'recovered', tip)
+  assert.equal((await g('rev-parse', 'recovered')).trim(), tip)
+})
+
+test('分支删除 · 保护当前、过期、锁定、目标移动和其他工作树签出的分支', async (t) => {
+  const { g, r, root, id, commit } = await fixture(t)
+  await g('branch', 'topic')
+  const tip = await commit('new')
+  await g('tag', 'main')
+  const s = await r.overview()
+  assert.equal(s.current, 'main')
+  const topic = s.refs.find((r) => r.name === 'topic')
+  await assert.rejects(
+    r.change(
+      s,
+      'deleteBranch',
+      s.refs.find((r) => r.name === 'main'),
+    ),
+    /当前/,
+  )
+  await assert.rejects(
+    r.change(s, 'deleteBranch', topic, '', () => false),
+    /状态/,
+  )
+  const lock = path.join(root, '.git', 'index.lock')
+  await fs.writeFile(lock, '')
+  await assert.rejects(r.change(s, 'deleteBranch', topic), /状态/)
+  await fs.unlink(lock)
+  await g('update-ref', topic.full, tip, id)
+  await assert.rejects(r.change(s, 'deleteBranch', topic), /更新/)
+  await g('worktree', 'add', path.join(root, 'linked'), 'topic')
+  await assert.rejects(r.change(s, 'deleteBranch', { ...topic, oid: tip }), /工作树/)
+  assert.equal((await g('rev-parse', topic.full)).trim(), tip)
+})
+
+test('分支删除 · 仅删除所选裸远端的同名分支，精确保护各远端 master', async (t) => {
+  const { g, r, root, id } = await fixture(t)
+  const names = ['origin', 'team/origin']
+  await g('branch', 'feature/master')
+  for (const remote of names) {
+    const bare = path.join(root, remote + '.git')
+    await g('init', '--bare', bare)
+    await g('remote', 'add', remote, bare)
+    await g('push', remote, 'HEAD:refs/heads/master', 'HEAD:refs/heads/feature/master')
+  }
+  const s = await r.overview()
+  for (const master of s.refs.filter((x) => x.remote && x.name === x.remoteName + '/master')) {
+    await assert.rejects(r.change(s, 'deleteBranch', master), /master/)
+  }
+  const { receive, take } = await conflictHost(t, root)
+  const { data } = await take('log')
+  const ref = 'refs/remotes/team/origin/feature/master'
+  receive({ type: 'branch', token: data.token, op: 'deleteBranch', ref })
+  const { key, prompt } = await take('prompt')
+  assert.equal(prompt.danger, true)
+  assert.match(prompt.info, /team\/origin.*refs\/heads\/feature\/master/)
+  assert.ok(!JSON.stringify(prompt).includes('team/origin.git'))
+  receive({ type: 'prompt', key, action: 'submit', value: 'ok' })
+  await take('log', (m) => !m.data.refs.some((r) => r.full === ref))
+  for (const remote of names) {
+    const branches = (await g('ls-remote', '--heads', remote)).trim().split('\n')
+    assert.ok(branches.includes(id + '\trefs/heads/master'))
+    assert.equal(branches.includes(id + '\trefs/heads/feature/master'), remote === 'origin')
+  }
+  assert.equal((await g('rev-parse', 'refs/heads/feature/master')).trim(), id)
+})
+
+test('分支删除 · 远端移动、服务端拒绝、地址变更与多个推送地址均不得误删', async (t) => {
+  const { r, g, root, commit, id } = await fixture(t)
+  const bare = path.join(root, 'remote.git')
+  await g('init', '--bare', bare)
+  await g('remote', 'add', 'origin', bare)
+  await g('push', 'origin', 'HEAD:refs/heads/topic')
+  const tip = await commit('new')
+  await g('push', 'origin', 'HEAD:refs/heads/main')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'origin/topic')
+  const url = await r.deletionDestination(ref)
+  const remove = () => r.change(s, 'deleteBranch', ref, url)
+  const server = (...args) => g('--git-dir=' + bare, ...args)
+  await server('update-ref', 'refs/heads/topic', tip, id)
+  await assert.rejects(remove(), /Fetch/)
+  assert.equal((await server('rev-parse', 'topic')).trim(), tip)
+  await server('update-ref', 'refs/heads/topic', id, tip)
+  await server('update-ref', '-d', 'refs/heads/topic', id)
+  await assert.rejects(remove(), /Fetch/)
+  await server('update-ref', 'refs/heads/topic', id)
+  await server('config', 'receive.denyDeletes', 'true')
+  await assert.rejects(remove(), /拒绝/)
+  assert.equal((await server('rev-parse', 'topic')).trim(), id)
+  await g('config', '--add', 'remote.origin.fetch', '+refs/heads/topic:refs/heads/main')
+  await assert.rejects(remove(), /映射有歧义/)
+  await g('config', '--replace-all', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+  await g('remote', 'set-url', '--push', 'origin', bare + '.other')
+  await assert.rejects(remove(), /地址已变化/)
+  await g('remote', 'set-url', '--push', '--add', 'origin', bare)
+  await assert.rejects(remove(), /仅配置一个/)
+})
+
+test('分支计数 · 中文分支的独立上游、同步、领先、落后、分叉、变基及 Fetch 清理', async (t) => {
+  const { r, g, root, commit, id } = await fixture(t)
+  const bare = path.join(root, 'remote.git')
+  await g('init', '--bare', bare)
+  await g('remote', 'add', 'origin', bare)
+  await g('push', 'origin', 'HEAD:refs/heads/中文')
+  await g('branch', '--set-upstream-to=origin/中文', 'main')
+  await g('branch', 'unbound')
+  const counts = async () => {
+    const s = await r.overview()
+    const main = s.refs.find((r) => r.name === 'main')
+    assert.equal(main.upstream, 'origin/中文')
+    assert.ok(s.refs.filter((r) => r.name !== 'main').every((r) => !r.upstream))
+    return [main.ahead, main.behind, main.upstreamGone]
+  }
+  assert.deepEqual(await counts(), [undefined, undefined, undefined])
+  await g('switch', '-c', 'publisher')
+  const tip = await commit('server', 'server.txt')
+  await g('push', 'origin', 'HEAD:refs/heads/backup')
+  await g('switch', 'main')
+  await g('--git-dir=' + bare, 'update-ref', 'refs/heads/中文', tip, id)
+  await r.fetch(false)
+  assert.deepEqual(await counts(), [undefined, 1, undefined])
+  await commit('local')
+  await commit('local2')
+  assert.deepEqual(await counts(), [2, 1, undefined])
+  const s = await r.overview()
+  await r.change(
+    s,
+    'rebase',
+    s.refs.find((r) => r.name === 'origin/中文'),
+  )
+  assert.deepEqual(await counts(), [2, undefined, undefined])
+  await g('--git-dir=' + bare, 'update-ref', '-d', 'refs/heads/中文', tip)
+  await r.fetch(true)
+  assert.deepEqual(await counts(), [undefined, undefined, true])
+})
+
+test('P0 本地删除 · Git 写入前目标推进，原子条件拒绝且保留新提交', async (t) => {
+  const { r, g, id } = await fixture(t)
+  await g('branch', 'topic')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'topic')
+  const tip = (await g('commit-tree', 'HEAD^{tree}', '-p', id, '-m', 'late save')).trim()
+  const git = r.git.bind(r)
+  let changed = false
+  r.git = async (args, ...rest) => {
+    if (args[0] === 'update-ref' && args.includes('--stdin')) {
+      await git(['update-ref', ref.full, tip, id])
+      changed = true
+    }
+    return git(args, ...rest)
+  }
+  await assert.rejects(r.change(s, 'deleteBranch', ref))
+  assert.ok(changed)
+  assert.equal((await g('rev-parse', ref.full)).trim(), tip)
+})
+
+test('P0 本地删除 · 锁定后确认工作树、冲突状态与旧票据，拒绝时释放锁', async (t) => {
+  const { r, g, id, root } = await fixture(t)
+  await g('branch', 'topic')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'topic')
+  let valid = true
+  const git = r.git.bind(r)
+  r.git = async (args, ...rest) => {
+    if (args[0] === 'worktree' && args[1] === 'list') valid = false
+    return git(args, ...rest)
+  }
+  await assert.rejects(
+    r.change(s, 'deleteBranch', ref, '', () => valid),
+    /状态/,
+  )
+  assert.equal(valid, false)
+  await g('worktree', 'add', '--detach', path.join(root, 'linked'), 'main')
+  const dir = (await g('-C', 'linked', 'rev-parse', '--absolute-git-dir')).trim()
+  const marker = path.join(dir, 'BISECT_START')
+  await fs.writeFile(marker, 'topic\n')
+  await assert.rejects(r.change(s, 'deleteBranch', ref), /工作树/)
+  await fs.unlink(marker)
+  await fs.mkdir(path.join(dir, 'rebase-merge'))
+  await fs.writeFile(path.join(dir, 'rebase-merge/head-name'), ref.full + '\n')
+  await assert.rejects(r.change(s, 'deleteBranch', ref), /工作树/)
+  assert.equal((await g('rev-parse', ref.full)).trim(), id)
+  await g('update-ref', ref.full, id, id)
+})
+
+async function deletionFixture(t) {
+  const f = await fixture(t)
+  const { root, g, r } = f
+  const a = path.join(root, "A '中文 $.git")
+  const b = path.join(root, 'B.git')
+  for (const server of [a, b]) {
+    await g('init', '--bare', '-b', 'master', server)
+    await g('push', server, 'HEAD:refs/heads/master', 'HEAD:refs/heads/topic', 'HEAD:refs/heads/other')
+  }
+  await g('remote', 'add', 'origin', a)
+  await g('fetch', 'origin')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'origin/topic')
+  const key = await r.deletionDestination(ref)
+  const remove = () => r.change(s, 'deleteBranch', ref, key)
+  const intact = async () => {
+    for (const dir of [a, b]) {
+      for (const name of ['master', 'topic', 'other'])
+        assert.equal((await g('-C', dir, 'rev-parse', '--verify', 'refs/heads/' + name)).trim(), f.id)
+    }
+    assert.equal((await g('rev-parse', ref.full)).trim(), f.id)
+  }
+  return { ...f, a, b, ref, remove, intact }
+}
+
+test('P0 远端删除 · 符号引用及不具备引用事务保护的远端在确认前阻断', async (t) => {
+  const { r, g, ref, a, intact } = await deletionFixture(t)
+  for (const name of ['master', 'other']) {
+    await g('-C', a, 'symbolic-ref', 'refs/heads/topic', 'refs/heads/' + name)
+    await assert.rejects(r.deletionDestination(ref), /符号引用/)
+    await intact()
+  }
+  await g('-C', a, 'update-ref', '--no-deref', 'refs/heads/topic', ref.oid)
+  await g('-C', a, 'config', 'hook.reference-transaction.enabled', 'false')
+  await assert.rejects(r.deletionDestination(ref), /事务保护/)
+  for (const url of ['git@example.invalid:team/repo.git', 'https://example.invalid/user/repo.git']) {
+    await g('remote', 'set-url', 'origin', url)
+    await assert.rejects(r.deletionDestination(ref), /网络远端/)
+  }
+  await intact()
+})
+
+test('P0 远端删除 · 最终检查后同 SHA 普通分支换成 master 别名，服务端拒绝解引用', async (t) => {
+  const { r, g, a, remove, intact } = await deletionFixture(t)
+  const git = r.git.bind(r)
+  let attempted = false
+  r.git = async (args, ...rest) => {
+    if (args[0] === 'push') {
+      attempted = true
+      await git(['-C', a, 'symbolic-ref', 'refs/heads/topic', 'refs/heads/master'])
+    }
+    return git(args, ...rest)
+  }
+  await assert.rejects(remove(), /拒绝/)
+  assert.ok(attempted)
+  await intact()
+  assert.equal((await g('-C', a, 'symbolic-ref', 'refs/heads/topic')).trim(), 'refs/heads/master')
+})
+
+test('P0 远端删除 · 同 SHA 仓库的 Fetch、推送地址与映射快照均须匹配', async (t) => {
+  const { g, a, b, remove, intact } = await deletionFixture(t)
+  await g('remote', 'set-url', '--push', 'origin', a)
+  await g('remote', 'set-url', 'origin', b)
+  await assert.rejects(remove(), /地址/)
+  await g('remote', 'set-url', '--push', 'origin', b)
+  await assert.rejects(remove(), /地址/)
+  await g('remote', 'set-url', 'origin', a)
+  await g('remote', 'set-url', '--push', 'origin', a)
+  await g('config', 'remote.origin.fetch', '+refs/heads/topic:refs/remotes/origin/topic')
+  await assert.rejects(remove(), /映射/)
+  await g('config', '--add', 'remote.origin.fetch', '+refs/heads/master:refs/remotes/origin/topic')
+  await assert.rejects(remove(), /歧义/)
+  await intact()
+})
+
+for (const mode of ['替换', '追加'])
+  test('P0 远端删除 · 最终 push 前' + mode + '推送地址，两个裸仓库均保留', async (t) => {
+    const { r, g, a, b, remove, intact } = await deletionFixture(t)
+    await g('remote', 'set-url', '--push', 'origin', a)
+    const git = r.git.bind(r)
+    let attempted = false
+    r.git = async (args, ...rest) => {
+      if (args[0] === 'push') {
+        assert.equal(args.at(-2), await fs.realpath(a))
+        attempted = true
+        await git(['remote', 'set-url', '--push', ...(mode === '追加' ? ['--add'] : []), 'origin', b])
+      }
+      return git(args, ...rest)
+    }
+    await assert.rejects(remove())
+    assert.ok(attempted)
+    await intact()
+  })
+
+test('P0 远端删除 · 保留服务端钩子，租约检查后切换别名也不能误删，正常目标可删', async (t) => {
+  const { g, a, b, ref, remove, intact } = await deletionFixture(t)
+  const hook = path.join(a, 'hooks', 'pre-receive')
+  await fs.writeFile(hook, '#!/bin/sh\necho STOP-POLICY >&2\nexit 1\n', { mode: 0o755 })
+  await assert.rejects(remove(), /STOP-POLICY/)
+  await intact()
+  // The server has already advertised the direct ref with the expected OID.
+  await fs.writeFile(hook, '#!/bin/sh\necho "ref: refs/heads/other" > refs/heads/topic\n')
+  await assert.rejects(remove(), /拒绝/)
+  assert.equal((await g('-C', a, 'symbolic-ref', 'refs/heads/topic')).trim(), 'refs/heads/other')
+  await intact()
+  await fs.unlink(hook)
+  await g('-C', a, 'update-ref', '--no-deref', 'refs/heads/topic', ref.oid)
+  await remove()
+  await assert.rejects(g('-C', a, 'rev-parse', '--verify', 'refs/heads/topic'))
+  await assert.rejects(g('rev-parse', '--verify', ref.full))
+  assert.equal((await g('-C', b, 'rev-parse', 'refs/heads/topic')).trim(), ref.oid)
+})
+
+test('P0 本地删除 · 已锁定的目标无法被外部改写，确认过期时保留原分支', async (t) => {
+  const { r, g, id } = await fixture(t)
+  await g('branch', 'topic')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'topic')
+  const tip = (await g('commit-tree', 'HEAD^{tree}', '-p', id, '-m', 'pending')).trim()
+  const git = r.git.bind(r)
+  let attempted = false
+  r.git = async (args, ...rest) => {
+    if (args[0] === 'worktree') {
+      await assert.rejects(git(['-c', 'core.filesRefLockTimeout=0', 'update-ref', ref.full, tip, id]))
+      attempted = true
+    }
+    return git(args, ...rest)
+  }
+  await assert.rejects(
+    r.change(s, 'deleteBranch', ref, '', () => !attempted),
+    /状态/,
+  )
+  assert.ok(attempted)
+  assert.equal((await g('rev-parse', ref.full)).trim(), id)
+})
+
+test('P1 删除映射 · 通配符两侧不能重叠，合法的零长度匹配可用', async (t) => {
+  const { g, r, ref } = await deletionFixture(t)
+  await g('config', 'remote.origin.fetch', '+refs/heads/top*pic:refs/remotes/origin/topic*')
+  await assert.rejects(r.deletionDestination(ref), /歧义|映射/)
+  await g('config', 'remote.origin.fetch', '+refs/heads/top*ic:refs/remotes/origin/topic*')
+  assert.ok(await r.deletionDestination(ref))
+})
+
+for (const primary of ['origin', 'mirror'])
+  test('P1 Fetch · ' + primary + ' 与 upstream 均刷新，拒绝过期删除后重算非当前分支计数', async (t) => {
+    const { root, r, g, id, commit } = await fixture(t)
+    for (const remote of [primary, 'upstream']) {
+      const bare = path.join(root, remote + '.git')
+      await g('init', '--bare', '-b', 'master', bare)
+      await g('remote', 'add', remote, bare)
+      await g('push', remote, 'HEAD:refs/heads/topic')
+    }
+    if (primary === 'origin') await g('branch', '--set-upstream-to=origin/topic', 'main')
+    await g('branch', '--track', 'sync', 'upstream/topic')
+    const tip = await commit('server')
+    for (const remote of [primary, 'upstream']) {
+      await g('push', remote, 'HEAD:refs/heads/backup')
+      await g('-C', remote + '.git', 'update-ref', 'refs/heads/topic', tip, id)
+    }
+    const before = await r.overview()
+    const target = before.refs.find((x) => x.name === 'upstream/topic')
+    const key = await r.deletionDestination(target)
+    await assert.rejects(r.change(before, 'deleteBranch', target, key), /Fetch/)
+    assert.ok(await r.fetch(false))
+    const after = await r.overview()
+    for (const remote of [primary, 'upstream'])
+      assert.equal(after.refs.find((x) => x.name === remote + '/topic').oid, tip)
+    assert.equal(after.refs.find((x) => x.name === 'sync').behind, 1)
+    await g('-C', 'upstream.git', 'update-ref', '-d', 'refs/heads/topic', tip)
+    assert.ok(await r.fetch(true))
+    const pruned = await r.overview()
+    assert.ok(pruned.refs.find((x) => x.name === 'sync').upstreamGone)
+    assert.ok(!pruned.refs.some((x) => x.full === target.full))
+    assert.equal(pruned.refs.find((x) => x.name === primary + '/topic').oid, tip)
+  })
+
+test('P1 上游 · 只接受已知机读状态，未知文本不误报失效或同步', async (t) => {
+  const { r, id } = await fixture(t)
+  const git = r.git.bind(r)
+  const states = ['gone', 'unknown', 'gone elsewhere', 'ahead 2, behind 3', '']
+  r.git = (args, ...rest) =>
+    args[0] === 'for-each-ref'
+      ? Promise.resolve(
+          states
+            .map((track, i) => ['refs/heads/test' + i, id, '', 'origin/test', track].join('\0'))
+            .join('\n'),
+        )
+      : git(args, ...rest)
+  const { refs } = await r.overview()
+  assert.deepEqual(
+    refs.map((x) => !!x.upstreamGone),
+    [true, false, false, false, false],
+  )
+  assert.equal(refs[1].upstream, undefined)
+  assert.equal(refs[2].upstream, undefined)
+  assert.equal(refs[3].ahead, 2)
+  assert.equal(refs[3].behind, 3)
+  assert.equal(refs[4].upstream, 'origin/test')
+})
+
+test('P1 上游 · 机读命令独立清理 Windows 混合大小写语言环境', async (t) => {
+  const { r } = await fixture(t)
+  const original = process.env
+  try {
+    process.env = { ...original, Lc_All: 'zh_CN', lc_messages: 'zh_CN', Language: 'zh_CN', Lang: 'zh_CN' }
+    const spy = t.mock.method(require('node:child_process'), 'execFile', (file, args, options, cb) => {
+      const vars = Object.entries(options.env).filter(([name]) =>
+        /^(lc_all|lc_messages|language|lang)$/i.test(name),
+      )
+      if (args.includes('for-each-ref'))
+        assert.deepEqual(Object.fromEntries(vars), { LC_ALL: 'C', LANGUAGE: 'C' })
+      else assert.equal(options.env.Lc_All, 'zh_CN')
+      cb(null, Buffer.alloc(0), Buffer.alloc(0))
+      return { stdin: null }
+    })
+    await r.git(['for-each-ref', '--format=%(upstream:track,nobracket)'])
+    await r.git(['status'])
+    spy.mock.restore()
+  } finally {
+    process.env = original
+  }
+})
+
+test('P1 旧 Git · worktree 不支持 -z 时仍拦截占用分支，允许未占用分支', async (t) => {
+  const { r, g, root } = await fixture(t)
+  await g('worktree', 'add', '-b', 'busy', path.join(root, 'linked'))
+  await g('branch', 'free')
+  const git = r.git.bind(r)
+  r.git = async (args, ...rest) => {
+    if (args[0] === 'worktree' && args.includes('-z')) throw Error('unknown switch z')
+    return git(args, ...rest)
+  }
+  const s = await r.overview()
+  const remove = (name) =>
+    r.change(
+      s,
+      'deleteBranch',
+      s.refs.find((x) => x.name === name),
+    )
+  await assert.rejects(remove('busy'), /工作树/)
+  await remove('free')
+  assert.ok(!(await r.overview()).refs.some((x) => x.name === 'free'))
+})
+
+test('复验 · push 入口前同路径替换裸仓库，两端同名同 SHA 均保留', async (t) => {
+  const { a, b, r, g, ref, remove } = await deletionFixture(t)
+  const git = r.git.bind(r)
+  let swapped = false
+  r.git = async (args, ...rest) => {
+    if (args[0] === 'push') {
+      await fs.rename(a, a + '.saved')
+      await fs.rename(b, a)
+      swapped = true
+    }
+    return git(args, ...rest)
+  }
+  await assert.rejects(remove(), /拒绝/)
+  assert.ok(swapped)
+  for (const dir of [a, a + '.saved'])
+    assert.equal((await g('-C', dir, 'rev-parse', 'refs/heads/topic')).trim(), ref.oid)
+  assert.equal((await g('rev-parse', ref.full)).trim(), ref.oid)
+})
+
+for (const linked of [false, true])
+  test(
+    '复验 · 列出工作树后并发签出不能产生悬空 HEAD，发起端为' + (linked ? '关联工作树' : '主工作树'),
+    async (t) => {
+      const { g, root, id } = await fixture(t)
+      const other = path.join(root, 'linked')
+      await g('worktree', 'add', '-b', 'other', other)
+      await g('branch', 'topic')
+      const r = new Repo(linked ? other : root)
+      t.after(() => r.dispose())
+      const s = await r.overview()
+      const ref = s.refs.find((x) => x.name === 'topic')
+      const git = r.git.bind(r)
+      const checkout = linked ? root : other
+      let attempted = false
+      r.git = async (args, ...rest) => {
+        const result = await git(args, ...rest)
+        if (args[0] === 'worktree' && args[1] === 'list' && !attempted) {
+          attempted = true
+          await assert.rejects(g('-C', checkout, 'switch', 'topic'))
+        }
+        return result
+      }
+      await r.change(s, 'deleteBranch', ref)
+      assert.ok(attempted)
+      await assert.rejects(g('rev-parse', '--verify', ref.full))
+      for (const dir of [root, other]) {
+        assert.equal((await g('-C', dir, 'rev-parse', '--verify', 'HEAD')).trim(), id)
+        assert.equal((await g('-C', dir, 'status', '--porcelain', '-uno')).trim(), '')
+      }
+      await g('-C', checkout, 'switch', '-c', 'topic')
+    },
+  )
+
+test('复验 · 工作树锁冲突不能删除分支或移除外部锁', async (t) => {
+  const { g, r, root, id } = await fixture(t)
+  await g('worktree', 'add', '--detach', path.join(root, 'linked'), 'main')
+  await g('branch', 'topic')
+  const dir = (await g('-C', 'linked', 'rev-parse', '--absolute-git-dir')).trim()
+  const lock = path.join(dir, 'HEAD.lock')
+  await fs.writeFile(lock, 'external')
+  const s = await r.overview()
+  await assert.rejects(
+    r.change(
+      s,
+      'deleteBranch',
+      s.refs.find((x) => x.name === 'topic'),
+    ),
+    /工作树/,
+  )
+  assert.equal((await g('rev-parse', 'topic')).trim(), id)
+  assert.equal(await fs.readFile(lock, 'utf8'), 'external')
+  await fs.unlink(lock)
+  await g('-C', 'linked', 'switch', 'topic')
+})
+
+for (const recreate of [false, true])
+  test('复验 · 清理已删分支的上游配置，保留其他分支及并发重建配置 ' + recreate, async (t) => {
+    const { r, g, id } = await fixture(t)
+    await g('branch', '--track', 'topic', 'main')
+    await g('branch', '--track', 'topic.side', 'main')
+    await g('config', 'branch.topic.pushRemote', 'old')
+    const s = await r.overview()
+    const ref = s.refs.find((x) => x.name === 'topic')
+    const git = r.git.bind(r)
+    let recreated = false
+    r.git = async (args, ...rest) => {
+      const result = await git(args, ...rest)
+      if (recreate && args[0] === 'update-ref' && args.includes('--stdin') && !recreated) {
+        recreated = true
+        await git(['branch', 'topic', id])
+        await git(['config', 'branch.topic.remote', 'new'])
+        await git(['config', 'branch.topic.merge', 'refs/heads/new'])
+        await git(['config', 'branch.topic.pushRemote', 'new'])
+      }
+      return result
+    }
+    const result = await r.change(s, 'deleteBranch', ref)
+    if (recreate) {
+      assert.ok(recreated)
+      assert.match(result.warning, /重新创建/)
+      assert.equal((await g('config', 'branch.topic.remote')).trim(), 'new')
+      assert.equal((await g('config', 'branch.topic.merge')).trim(), 'refs/heads/new')
+      assert.equal((await g('config', 'branch.topic.pushRemote')).trim(), 'new')
+    } else {
+      assert.equal(result, '')
+      await g('branch', 'topic', id)
+      for (const key of ['remote', 'merge', 'pushRemote'])
+        await assert.rejects(g('config', 'branch.topic.' + key))
+      assert.equal((await r.overview()).refs.find((x) => x.name === 'topic').upstream, undefined)
+    }
+    assert.equal((await g('config', 'branch.topic.side.merge')).trim(), 'refs/heads/main')
+  })
+
+// A loopback GraphQL double backed by a disposable bare repo. Neither Git nor
+// the HTTP client connects to a real provider. Only a synthetic token is used.
+async function githubFixture(t, url) {
+  const f = await fixture(t)
+  const { g, root, id } = f
+  const bare = path.join(root, 'api.git')
+  const source = 'refs/heads/feature/x'
+  const remote = (...args) => g('-C', bare, ...args)
+  await g('init', '--bare', '-b', 'master', bare)
+  await g('push', bare, 'HEAD:refs/heads/master', 'HEAD:' + source)
+  await g('remote', 'add', 'origin', url)
+  await g('update-ref', 'refs/remotes/origin/feature/x', id)
+  const token = 'jetgit-test-only'
+  const r = new Repo(root, undefined, async () => token)
+  t.after(() => r.dispose())
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.remote)
+  const data = {
+    viewer: { id: 'viewer-1', login: 'reviewer' },
+    repository: {
+      id: 'repo-1',
+      nameWithOwner: 'test/example',
+      defaultBranchRef: { name: 'master' },
+      ref: {
+        id: 'ref-1',
+        prefix: 'refs/heads/',
+        name: 'feature/x',
+        target: { __typename: 'Commit', oid: id },
+        refUpdateRule: null,
+      },
+    },
+  }
+  const requests = []
+  const control = {}
+  const server = require('node:http').createServer(async (req, res) => {
+    let body = ''
+    for await (const part of req) body += part
+    const msg = JSON.parse(body)
+    requests.push(msg)
+    const reply = (obj) => res.end(JSON.stringify(obj))
+    if (req.headers.authorization !== 'Bearer ' + token || req.method !== 'POST')
+      return reply({ errors: [{}] })
+    if (msg.query.startsWith('query ')) return reply({ data })
+    const input = msg.variables.input
+    if (control.beforeWrite) await control.beforeWrite()
+    const [change] = input.refUpdates
+    if (
+      input.repositoryId !== data.repository.id ||
+      change.name !== source ||
+      change.afterOid !== '0'.repeat(40) ||
+      change.force !== false ||
+      control.refuse
+    )
+      return reply({ errors: [{ message: token }] })
+    try {
+      await remote('update-ref', '--no-deref', '-d', source, change.beforeOid)
+      reply({ data: { updateRefs: { clientMutationId: input.clientMutationId } } })
+    } catch {
+      reply({ errors: [{ message: 'stale' }] })
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  const localFetch = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', (endpoint, options) => {
+    assert.equal(endpoint, 'https://api.github.com/graphql')
+    assert.equal(options.redirect, 'error')
+    return localFetch('http://127.0.0.1:' + server.address().port + '/graphql', options)
+  })
+  return { ...f, r, s, ref, token, source, data, requests, remote, control }
+}
+
+for (const url of [
+  'https://github.com/test/example.git',
+  'git@github.com:test/example.git',
+  'ssh://git@github.com/test/example.git',
+])
+  test('复验 · GitHub 条件删除经宿主确认 ' + url, async (t) => {
+    const { root, token, id, ref, requests, remote, source } = await githubFixture(t, url)
+    const { take, receive } = await conflictHost(t, root, {
+      getSession: async (provider, scopes) => {
+        assert.equal(provider, 'github')
+        assert.deepEqual(scopes, ['repo'])
+        return { accessToken: token }
+      },
+    })
+    const { data } = await take('log')
+    const request = { type: 'branch', token: data.token, ref: ref.full, op: 'deleteBranch' }
+    receive(request)
+    const cancel = await take('prompt')
+    assert.ok(!JSON.stringify(cancel).includes(token))
+    assert.match(cancel.prompt.from, /github.com\/test\/example.*reviewer/)
+    assert.ok(cancel.prompt.info.includes(source))
+    receive({ type: 'prompt', key: cancel.key, action: 'cancel' })
+    assert.equal(requests.length, 1)
+    receive(request)
+    const confirm = await take('prompt')
+    receive({ type: 'prompt', key: confirm.key, action: 'submit', value: 'ok' })
+    await take('log', (m) => !m.data.refs.some((entry) => entry.full === ref.full))
+    assert.equal(requests.length, 4)
+    assert.deepEqual(requests[0].variables, { owner: 'test', name: 'example', ref: source })
+    const { query, variables } = requests.at(-1)
+    assert.match(query, /updateRefs\(input:/)
+    assert.equal(variables.input.repositoryId, 'repo-1')
+    assert.deepEqual(variables.input.refUpdates, [
+      { name: source, beforeOid: id, afterOid: '0'.repeat(40), force: false },
+    ])
+    await assert.rejects(remote('rev-parse', '--verify', source))
+    assert.equal((await remote('rev-parse', 'refs/heads/master')).trim(), id)
+  })
+
+test('复验 · GitHub 拦截受保护分支、非直接引用、账户和仓库变更及服务端拒绝', async (t) => {
+  const { r, s, ref, requests, data, remote, source, control, token, id, g } = await githubFixture(
+    t,
+    'git@github.com:test/example.git',
+  )
+  const key = await r.deletionDestination(ref)
+  const remove = () => r.change(s, 'deleteBranch', ref, key)
+  for (const [obj, field, value] of [
+    [data.repository, 'id', 'repo-2'],
+    [data.viewer, 'id', 'viewer-2'],
+    [data.repository, 'nameWithOwner', 'other/example'],
+    [data.repository.ref, 'id', 'replaced'],
+    [data.repository.ref, 'name', 'master'],
+    [data.repository.ref.target, '__typename', 'Ref'],
+    [data.repository.ref, 'refUpdateRule', { allowsDeletions: false }],
+    [data.repository.defaultBranchRef, 'name', 'feature/x'],
+  ]) {
+    const saved = obj[field]
+    obj[field] = value
+    await assert.rejects(remove())
+    obj[field] = saved
+  }
+  assert.ok(requests.every((msg) => msg.query.startsWith('query ')))
+  control.refuse = true
+  await assert.rejects(remove(), (e) => e.message.includes('GitHub') && !e.message.includes(token))
+  assert.equal((await remote('rev-parse', source)).trim(), id)
+  assert.equal((await g('rev-parse', ref.full)).trim(), id)
+})
+
+test('复验 · GitHub 最后写入瞬间提交变化，服务端条件删除拒绝且保留新提交', async (t) => {
+  const { r, s, ref, remote, source, control, id, g } = await githubFixture(
+    t,
+    'https://github.com/test/example',
+  )
+  const key = await r.deletionDestination(ref)
+  const tip = (
+    await remote(
+      '-c',
+      'user.name=test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit-tree',
+      id + '^{tree}',
+      '-p',
+      id,
+      '-m',
+      'advance',
+    )
+  ).trim()
+  control.beforeWrite = () => remote('update-ref', source, tip, id)
+  await assert.rejects(r.change(s, 'deleteBranch', ref, key), /Fetch/)
+  assert.equal((await remote('rev-parse', source)).trim(), tip)
+  assert.equal((await g('rev-parse', ref.full)).trim(), id)
+})
+
+test('复验 · GitHub 仅识别规范地址，禁止向仿冒域名或带凭据的地址发送授权', () => {
+  const { githubRepository } = require('../.build/githubDeletion')
+  for (const url of [
+    'https://github.com.evil.invalid/test/example',
+    'http://github.com/test/example',
+    'https://github.com@evil.invalid/test/example',
+    'https://token@github.com/test/example',
+    'git@github.com:org/../repo.git',
+    'ssh://git@github.com:8080/test/example',
+    'https://github.com/test/example?next=1',
+  ])
+    assert.equal(githubRepository(url), undefined)
+})
+
+test('复验 · 清理上游期间保持同名引用的不存在条件，完成后才能重建', async (t) => {
+  const { r, g, id } = await fixture(t)
+  await g('branch', '--track', 'topic', 'main')
+  const s = await r.overview()
+  const ref = s.refs.find((x) => x.name === 'topic')
+  const git = r.git.bind(r)
+  let checked = false
+  r.git = async (args, ...rest) => {
+    if (args.includes('--unset-all') && !checked) {
+      await assert.rejects(
+        git(['-c', 'core.filesRefLockTimeout=0', 'update-ref', ref.full, id, '0'.repeat(id.length)]),
+      )
+      checked = true
+    }
+    return git(args, ...rest)
+  }
+  assert.equal(await r.change(s, 'deleteBranch', ref), '')
+  assert.ok(checked)
+  await g('branch', 'topic', id)
+  await assert.rejects(g('config', 'branch.topic.remote'))
 })
